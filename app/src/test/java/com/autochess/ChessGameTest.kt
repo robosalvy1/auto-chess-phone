@@ -90,20 +90,46 @@ class ChessGameTest {
     }
 
     @Test
-    fun fallbackEngineHandlesQuietCheckEvasionAndAvoidsLosingRepetition() = runBlocking {
-        // White has a huge material advantage (extra queen + rook) and has already repeated once;
-        // fallback must NOT repeat for a draw when it has a winning move.
-        val g = ChessGame.fromFen("6k1/5ppp/8/8/8/8/5PPP/4Q1K1 w - - 0 1")
-        g.makeMoveUci("e1e8")
-        // Verify checkmate immediately
-        assertEquals(GameStatus.WHITE_WINS_CHECKMATE, g.getStatus())
+    fun fallbackEngineDoesNotScoreSecondGameHistoryOccurrenceAsDraw() = runBlocking {
+        // 1. Nf3 Nf6 2. Ng1 — Black playing 2...Ng8 repeats the initial position only a 2nd time,
+        // NOT a threefold draw! Verify game is still IN_PROGRESS and fallback evaluates normally.
+        val g = ChessGame.startPosition()
+        assertNotNull(g.makeMoveUci("g1f3"))
+        assertNotNull(g.makeMoveUci("g8f6"))
+        assertNotNull(g.makeMoveUci("f3g1"))
+        val afterSecond = g.copy().apply { assertNotNull(makeMoveUci("f6g8")) }
+        assertEquals(GameStatus.IN_PROGRESS, afterSecond.getStatus())
+        assertEquals(2, afterSecond.repetitionCount())
 
-        // Forced quiet king evasion in check
-        val checkPos = ChessGame.fromFen("6k1/5ppp/8/8/8/8/5P1P/4r1K1 w - - 0 1")
+        // Even more explicitly: White is up a full Queen and just played Nf3->Ng1 (prior position seen once).
+        // Returning the Black knight to g8 only reaches repetitionCount == 2; White must still evaluate
+        // strongly winning (NOT 0) and avoid blundering!
+        val winning = ChessGame.fromFen("6kn/5ppp/8/8/8/8/5PPP/3Q1NK1 w - - 0 1")
+        assertNotNull(winning.makeMoveUci("f1g3"))
+        assertNotNull(winning.makeMoveUci("h8g6"))
+        assertNotNull(winning.makeMoveUci("g3f1"))
         val engine = KotlinFallbackEngine()
-        val res = engine.findBestMove(checkPos, 300)
+        val res = engine.findBestMove(winning, 250)
         assertNotNull(res)
-        assertEquals("g1g2", res!!.bestMove.toUci())
+        // Black is massively down a Queen, so Black's evaluation must be strongly negative (not 0 draw)
+        assertTrue("Second occurrence must not evaluate as 0 draw, got ${res!!.scoreCp}", (res.scoreCp ?: 0) < -500)
+    }
+
+    @Test
+    fun fallbackEngineQuiescenceSearchesQuietCheckEvasions() = runBlocking {
+        // Multiple legal moves at root (so engine runs full search + quiescence).
+        // White has a Rook on e1 and a pawn on h2; Black has King on g8, pawn on f7, pawn on g7, pawn on h6,
+        // and a Rook on e7 defending e8? No: Black King on g8 with quiet escape square h7!
+        // White Rook on e1 can capture a hanging pawn on e8? Better: White Rook captures pawn on d8 giving check
+        // (1. Rxd8+ Kh7) vs capturing a hanging Queen on a5 (1. Rxa5) where Black has NO mate.
+        // Without quiet check evasions in quiescence, 1. Rxd8+ would falsely look like checkmate (+900000)
+        // because Black has NO capture evasion — only quiet Kh7! With quiet evasions in quiescence,
+        // White sees Kh7 escapes and prefers capturing the free Queen Rxa5!
+        val g = ChessGame.fromFen("3p2k1/5pp1/7p/q7/8/8/6PP/R2R2K1 w - - 0 1")
+        val engine = KotlinFallbackEngine()
+        val res = engine.findBestMove(g, 350)
+        assertNotNull(res)
+        assertEquals("Must capture free Queen a5 rather than mis-evaluating Rxd8+ as mate", "a1a5", res!!.bestMove.toUci())
     }
 
     @Test

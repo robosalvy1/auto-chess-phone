@@ -1,4 +1,5 @@
 import java.net.URI
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -134,6 +135,9 @@ fun sha256Hex(file: File): String {
 val fetchStockfish by tasks.registering {
     val jniOutDir = generatedStockfishJniDir
     val targetFile = jniOutDir.map { it.file("arm64-v8a/libstockfish.so") }
+    inputs.property("stockfishReleaseTag", stockfishReleaseTag)
+    inputs.property("stockfishArchiveUrl", stockfishArchiveUrl)
+    inputs.property("stockfishArchiveSha256", stockfishArchiveSha256)
     outputs.file(targetFile)
 
     doLast {
@@ -179,11 +183,20 @@ val fetchStockfish by tasks.registering {
         finalFile.parentFile.mkdirs()
         val stagingFile = File(finalFile.parentFile, "libstockfish.so.tmp")
         extractedBin.copyTo(stagingFile, overwrite = true)
-        Files.move(
-            stagingFile.toPath(),
-            finalFile.toPath(),
-            StandardCopyOption.REPLACE_EXISTING
-        )
+        try {
+            Files.move(
+                stagingFile.toPath(),
+                finalFile.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                stagingFile.toPath(),
+                finalFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        }
         logger.lifecycle("Prepared 16 KB-aligned Stockfish ARM64 at ${finalFile.path}")
     }
 }

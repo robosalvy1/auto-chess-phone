@@ -397,4 +397,95 @@ class VisionAndTrackerTest {
         )
         assertEquals(Piece.WQ, tracker.game.board[Square.fromAlgebraic("g8")])
     }
+
+    @Test
+    fun relocationPreservesLiveGamePastOpening() {
+        val tracker = GameStateTracker()
+        val realBoard = ChessGame.startPosition()
+
+        val f0 = renderPhoneScreen(realBoard, PieceColor.WHITE, boardLeft = 0, boardTop = 310, boardSize = 540)
+        assertTrue(tracker.onFrame(f0, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(f0, 1200L) is TrackerEvent.GameStarted)
+
+        // Play 1. e4 e5 2. Nf3 (3 plies — past startup 2-ply recognition!)
+        val e4 = realBoard.findLegalMoveByUci("e2e4")!!
+        tracker.notifyOurMoveDispatched(e4, 1500L)
+        realBoard.makeMove(e4)
+        val f1 = renderPhoneScreen(realBoard, PieceColor.WHITE)
+        tracker.onFrame(f1, 1700L)
+        assertTrue(tracker.onFrame(f1, 1900L) is TrackerEvent.OurMoveConfirmed)
+
+        realBoard.makeMoveUci("e7e5")
+        val f2 = renderPhoneScreen(realBoard, PieceColor.WHITE)
+        var gotE5 = false
+        for (s in 1..4) {
+            if (tracker.onFrame(f2, 2000L + s * 180L) is TrackerEvent.OpponentMoved) {
+                gotE5 = true
+                break
+            }
+        }
+        assertTrue(gotE5)
+
+        val nf3 = realBoard.findLegalMoveByUci("g1f3")!!
+        tracker.notifyOurMoveDispatched(nf3, 3000L)
+        realBoard.makeMove(nf3)
+        val f3 = renderPhoneScreen(realBoard, PieceColor.WHITE)
+        tracker.onFrame(f3, 3200L)
+        assertTrue(tracker.onFrame(f3, 3400L) is TrackerEvent.OurMoveConfirmed)
+
+        // Now simulate device rotation / resize shifting the board!
+        tracker.invalidateBoardGeometryForRelocation()
+        assertEquals(GameStateTracker.Phase.SEARCHING_BOARD, tracker.phase)
+
+        // Opponent plays 2...Nc6 on the relocated board (shifted inset geometry)
+        realBoard.makeMoveUci("b8c6")
+        val relocatedFrame = renderPhoneScreen(
+            realBoard, PieceColor.WHITE, boardLeft = 22, boardTop = 260, boardSize = 496
+        )
+        // Reacquires board while preserving live game
+        tracker.onFrame(relocatedFrame, 4000L)
+        assertEquals(GameStateTracker.Phase.OPPONENT_TURN, tracker.phase)
+
+        // Detects 2...Nc6 seamlessly on the relocated board!
+        var detectedNc6: TrackerEvent? = null
+        for (s in 1..4) {
+            val ev = tracker.onFrame(relocatedFrame, 4200L + s * 180L)
+            if (ev is TrackerEvent.OpponentMoved) {
+                detectedNc6 = ev
+                break
+            }
+        }
+        assertNotNull("Must detect 2...Nc6 after relocation", detectedNc6)
+        assertEquals("b8c6", (detectedNc6 as TrackerEvent.OpponentMoved).move.toUci())
+        assertEquals(realBoard.toFen(), tracker.game.toFen())
+    }
+
+    @Test
+    fun confirmationHardDeadlineExpiresEvenUnderContinuouslyChangingFrames() {
+        val tracker = GameStateTracker()
+        val start = ChessGame.startPosition()
+        val f0 = renderPhoneScreen(start, PieceColor.WHITE)
+        assertTrue(tracker.onFrame(f0, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(f0, 1200L) is TrackerEvent.GameStarted)
+
+        val e4 = start.findLegalMoveByUci("e2e4")!!
+        tracker.notifyOurMoveDispatched(e4, 2000L)
+
+        // Alternate slightly different frames (simulating continuous animation / clock blink / jitter)
+        // so stability never settles; once past OUR_MOVE_HARD_TIMEOUT_MS, expiry MUST fire instead of hanging or retrying!
+        val fAlt = renderPhoneScreen(start, PieceColor.WHITE, theme = chessComWood)
+        var t = 2200L
+        var expired: TrackerEvent? = null
+        for (i in 0..30) {
+            val frame = if (i % 2 == 0) f0 else fAlt
+            val ev = tracker.onFrame(frame, t)
+            if (ev is TrackerEvent.ResyncRequired) {
+                expired = ev
+                break
+            }
+            assertFalse("Must not emit retry past hard deadline", ev is TrackerEvent.OurMoveNeedsRetry && (t - 2000L) >= GameStateTracker.OUR_MOVE_HARD_TIMEOUT_MS)
+            t += 200L
+        }
+        assertNotNull("Hard confirmation deadline must expire even under unstable frames", expired)
+    }
 }

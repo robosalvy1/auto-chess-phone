@@ -188,7 +188,7 @@ class ChessGame private constructor(
         return generateLegalMoves().any { it.isEnPassant }
     }
 
-    private fun positionKey(): String {
+    fun positionKey(): String {
         val sb = StringBuilder(72)
         for (rank in 7 downTo 0) {
             var empty = 0

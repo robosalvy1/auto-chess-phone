@@ -33,8 +33,9 @@ sealed class TrackerEvent {
  *
  * Tracks the game from Move 0 (or 1-2 plies after Move 0 if White already opened before activation),
  * self-calibrates White/Black luminance threshold + all 12 piece templates from the starting squares,
- * waits for animation stability before reading any move, verifies every move (including promoted
- * piece identity) against strict legal chess transitions, and enforces bounded confirmation deadlines.
+ * preserves live games across rotation/resize board relocations, waits for animation stability,
+ * verifies every move (including promoted piece identity) against strict legal transitions, and
+ * enforces monotonic hard confirmation deadlines that always take precedence over retries.
  */
 class GameStateTracker {
 
@@ -65,14 +66,15 @@ class GameStateTracker {
     private var lastFrame: PixelBuffer? = null
     private var stableFrameCount: Int = 0
     private var obstructedCount: Int = 0
+    private var relocatingLiveGame: Boolean = false
 
-    // Pending move confirmation (ours)
+    // Pending move confirmation (ours) using strictly monotonic timestamps
     private var pendingOurMove: Move? = null
     private var pendingOurMoveFirstDispatchedMs: Long = 0L
     private var pendingOurMoveLastAttemptMs: Long = 0L
     private var pendingOurMoveRetries: Int = 0
 
-    // Opponent move debouncing (require agreeing stable detections to eliminate transient glitches)
+    // Opponent move debouncing
     private var candidateOpponentMove: Move? = null
     private var candidateOpponentHits: Int = 0
     private var opponentMismatchStreak: Int = 0
@@ -80,8 +82,10 @@ class GameStateTracker {
     companion object {
         private const val STABILITY_DIFF_THRESHOLD = 3.2f
         private const val OUR_MOVE_RETRY_TIMEOUT_MS = 1400L
-        private const val OUR_MOVE_HARD_TIMEOUT_MS = 4500L
+        const val OUR_MOVE_HARD_TIMEOUT_MS = 4500L
         private const val MAX_OBSTRUCTED_FRAMES = 6
+
+        fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
     }
 
     fun reset() {
@@ -92,19 +96,31 @@ class GameStateTracker {
         lastFrame = null
         stableFrameCount = 0
         obstructedCount = 0
+        relocatingLiveGame = false
         clearPendingOurMove()
         candidateOpponentMove = null
         candidateOpponentHits = 0
         opponentMismatchStreak = 0
     }
 
-    fun resetToBoardSearch() {
+    /**
+     * Invalidates only the screen board rectangle (e.g. after device rotation or display resize)
+     * while preserving an active mid-game [ChessGame] so auto-play resumes cleanly once the board
+     * is reacquired at its new coordinates.
+     */
+    fun invalidateBoardGeometryForRelocation() {
+        val hadLiveGame = phase == Phase.OUR_TURN ||
+            phase == Phase.CONFIRMING_OUR_MOVE ||
+            phase == Phase.OPPONENT_TURN
         boardRect = null
-        phase = Phase.SEARCHING_BOARD
         lastFrame = null
         stableFrameCount = 0
         obstructedCount = 0
         clearPendingOurMove()
+        candidateOpponentMove = null
+        candidateOpponentHits = 0
+        relocatingLiveGame = hadLiveGame
+        phase = Phase.SEARCHING_BOARD
     }
 
     private fun clearPendingOurMove() {
@@ -117,7 +133,7 @@ class GameStateTracker {
     /**
      * Called by the controller right after AccessibilityService taps/drags [move] on screen.
      */
-    fun notifyOurMoveDispatched(move: Move, nowMs: Long = System.currentTimeMillis()) {
+    fun notifyOurMoveDispatched(move: Move, nowMs: Long = monotonicNowMs()) {
         pendingOurMove = move
         pendingOurMoveFirstDispatchedMs = nowMs
         pendingOurMoveLastAttemptMs = nowMs
@@ -144,19 +160,73 @@ class GameStateTracker {
     }
 
     /**
-     * Processes a newly captured screen frame.
+     * Checks after tapping (from, to) on a pawn promotion whether the promotion already completed
+     * automatically on screen (e.g. Chess.com auto-queen) or whether a promotion picker is open.
      */
-    fun onFrame(frame: PixelBuffer, nowMs: Long = System.currentTimeMillis()): TrackerEvent {
+    fun isPromotionAlreadyCompleted(frame: PixelBuffer, move: Move): Boolean {
+        val rect = boardRect ?: return false
+        val expected = game.copy().apply { makeMove(move) }
+        val observations = SquareAnalyzer.analyzeBoard(frame, rect)
+        val chessObs = mapObservationsToChessSquares(observations, playerColor, whiteLumThreshold)
+        return countMismatches(chessObs, expected.occupancyMap()) == 0
+    }
+
+    /**
+     * Checks whether a promotion picker overlay is visually present over the promotion file
+     * (squares along the promotion file changed from the pre-move board state).
+     */
+    fun isPromotionPickerLikelyVisible(frame: PixelBuffer, move: Move): Boolean {
+        val rect = boardRect ?: return false
+        if (isPromotionAlreadyCompleted(frame, move)) return false
+        val observations = SquareAnalyzer.analyzeBoard(frame, rect)
+        val (toRow, toCol) = rect.chessSquareToScreenCell(move.to, playerColor)
+        val dir = if (toRow == 0) 1 else -1
+        var changedAlongFile = 0
+        for (offset in 0..3) {
+            val r = (toRow + offset * dir).coerceIn(0, 7)
+            val sq = rect.screenCellToChessSquare(r, toCol, playerColor)
+            val expectedBefore = when {
+                Piece.isWhite(game.board[sq]) -> SquareObservation.OCC_WHITE
+                Piece.isBlack(game.board[sq]) -> SquareObservation.OCC_BLACK
+                else -> SquareObservation.OCC_EMPTY
+            }
+            val obs = observations[r * 8 + toCol]
+            // Promotion picker places 4 piece icons along rows 0..3 of the promotion file
+            if (obs.occupied || obs.classifyOccupancy(whiteLumThreshold) != expectedBefore) {
+                changedAlongFile++
+            }
+        }
+        return changedAlongFile >= 2
+    }
+
+    /**
+     * Processes a newly captured screen frame using a monotonic timestamp [nowMs].
+     */
+    fun onFrame(frame: PixelBuffer, nowMs: Long = monotonicNowMs()): TrackerEvent {
+        // 0. Check hard confirmation expiry BEFORE any early return (stability/obstruction)
+        // so continuously changing frames can NEVER bypass the confirmation deadline!
+        if (phase == Phase.CONFIRMING_OUR_MOVE && pendingOurMove != null) {
+            val elapsed = nowMs - pendingOurMoveFirstDispatchedMs
+            if (elapsed >= OUR_MOVE_HARD_TIMEOUT_MS) {
+                return expirePendingConfirmation(frame)
+            }
+        }
+
         // 1. Locate or verify the 8x8 chessboard
         var rect = boardRect
         if (rect == null) {
             val located = BoardLocator.locateBoard(frame) ?: return TrackerEvent.SearchingForBoard
             boardRect = located.rect
             rect = located.rect
-            phase = Phase.WAITING_GAME_START
             lastFrame = frame
             stableFrameCount = 0
             obstructedCount = 0
+            if (relocatingLiveGame) {
+                relocatingLiveGame = false
+                phase = if (game.sideToMove == playerColor) Phase.OUR_TURN else Phase.OPPONENT_TURN
+                return TrackerEvent.Waiting
+            }
+            phase = Phase.WAITING_GAME_START
             return TrackerEvent.BoardFoundWaitingForGame(rect)
         }
 
@@ -166,7 +236,6 @@ class GameStateTracker {
             lastFrame = frame
             stableFrameCount = 0
             if (obstructedCount >= MAX_OBSTRUCTED_FRAMES) {
-                // Try re-locating in case board shifted vertically (e.g. banner appeared)
                 val relocated = BoardLocator.locateBoard(frame)
                 if (relocated != null) {
                     boardRect = relocated.rect
@@ -220,10 +289,57 @@ class GameStateTracker {
         }
     }
 
-    /**
-     * Checks if the current board shows the starting position (or 1-2 plies into a fresh game).
-     * Learns piece brightness threshold, player color, and all 12 piece visual templates.
-     */
+    private fun expirePendingConfirmation(frame: PixelBuffer): TrackerEvent {
+        val rect = boardRect
+        val move = pendingOurMove
+        clearPendingOurMove()
+
+        if (rect != null && BoardLocator.verifyBoard(frame, rect).isValid) {
+            val observations = SquareAnalyzer.analyzeBoard(frame, rect)
+            val chessObs = mapObservationsToChessSquares(observations, playerColor, whiteLumThreshold)
+
+            // Last-chance check if our move or an alternative legal move actually landed
+            if (move != null) {
+                val expectedAfterOurs = game.copy().apply { makeMove(move) }
+                if (countMismatches(chessObs, expectedAfterOurs.occupancyMap()) == 0) {
+                    val actualMove = resolveObservedPromotion(move, game, observations)
+                    game.makeMove(actualMove)
+                    val status = game.getStatus()
+                    if (status != GameStatus.IN_PROGRESS) {
+                        phase = Phase.GAME_OVER
+                        return TrackerEvent.GameEnded(status, status.name)
+                    }
+                    phase = Phase.OPPONENT_TURN
+                    return TrackerEvent.OurMoveConfirmed(actualMove, game)
+                }
+            }
+
+            val beforeMismatches = countMismatches(chessObs, game.occupancyMap())
+            if (beforeMismatches <= 1) {
+                phase = Phase.OUR_TURN
+                return TrackerEvent.ResyncRequired
+            }
+
+            val observedAlt = matchBestLegalMove(game, observations, chessObs)
+            if (observedAlt != null) {
+                game.makeMove(observedAlt)
+                val status = game.getStatus()
+                if (status != GameStatus.IN_PROGRESS) {
+                    phase = Phase.GAME_OVER
+                    return TrackerEvent.GameEnded(status, status.name)
+                }
+                phase = Phase.OPPONENT_TURN
+                return TrackerEvent.OurMoveConfirmed(observedAlt, game)
+            }
+
+            val startCheck = tryCheckFreshReset(observations, rect)
+            if (startCheck != null) return startCheck
+        }
+
+        phase = Phase.WAITING_GAME_START
+        return TrackerEvent.ResyncRequired
+    }
+
     private fun tryDetectNewGameStart(
         observations: Array<SquareObservation>,
         rect: BoardRect,
@@ -268,16 +384,13 @@ class GameStateTracker {
         val threshold = (topMedianLum + botMedianLum) / 2f
         val chessObs = mapObservationsToChessSquares(observations, detectedPlayerColor, threshold)
 
-        // Case A: Exact Move 0 starting position
         val freshGame = ChessGame.startPosition()
-        val startMismatches = countMismatches(chessObs, freshGame.occupancyMap())
-        if (startMismatches == 0) {
+        if (countMismatches(chessObs, freshGame.occupancyMap()) == 0) {
             commitNewGame(freshGame, detectedPlayerColor, threshold, observations, rect)
             val isOurs = freshGame.sideToMove == detectedPlayerColor
             return TrackerEvent.GameStarted(rect, detectedPlayerColor, isOurs, emptyList())
         }
 
-        // Case B: 1-ply after start (e.g. user plays Black and White already opened 1. e4)
         val onePlyMatch = findMatchingStartSequence(freshGame, chessObs, maxDepth = 1)
         if (onePlyMatch != null) {
             val g = ChessGame.startPosition()
@@ -287,7 +400,6 @@ class GameStateTracker {
             return TrackerEvent.GameStarted(rect, detectedPlayerColor, isOurs, onePlyMatch)
         }
 
-        // Case C: 2-ply after start (only during initial game lock, NEVER during live mid-game rematch check!)
         if (allowTwoPly) {
             val twoPlyMatch = findMatchingStartSequence(freshGame, chessObs, maxDepth = 2)
             if (twoPlyMatch != null) {
@@ -349,6 +461,7 @@ class GameStateTracker {
         game = newGame
         playerColor = color
         whiteLumThreshold = lumThreshold
+        relocatingLiveGame = false
         clearPendingOurMove()
         candidateOpponentMove = null
         candidateOpponentHits = 0
@@ -383,15 +496,12 @@ class GameStateTracker {
             return TrackerEvent.GameEnded(status, status.name)
         }
 
-        // Priority 1: Does the board still match our current live position?
-        // Never run rematch detection when the live game position matches!
         val chessObs = mapObservationsToChessSquares(observations, playerColor, whiteLumThreshold)
         val currentMismatches = countMismatches(chessObs, game.occupancyMap())
         if (currentMismatches == 0) {
             return TrackerEvent.ReadyForEngineMove(game.copy(), playerColor, rect)
         }
 
-        // Priority 2: Did the user manually play a legal move on our turn?
         if (currentMismatches >= 2) {
             val manualMove = matchBestLegalMove(game, observations, chessObs)
             if (manualMove != null) {
@@ -406,8 +516,6 @@ class GameStateTracker {
             }
         }
 
-        // Priority 3: Only if board diverged from current position & no legal move matched,
-        // check if a brand-new game/rematch started!
         if (game.moveHistory.size >= 1 && currentMismatches >= 2) {
             val startCheck = tryCheckFreshReset(observations, rect)
             if (startCheck != null) return startCheck
@@ -432,8 +540,6 @@ class GameStateTracker {
         // 1. Did our move land cleanly on the board?
         val afterMismatches = countMismatches(chessObs, expectedAfterOurs.occupancyMap())
         if (afterMismatches == 0) {
-            // If this move was a pawn promotion, verify the ACTUAL promoted piece type on screen
-            // (e.g. if Chess.com auto-queened when we requested a Knight, record Queen!).
             val actualMove = resolveObservedPromotion(move, game, observations)
             game.makeMove(actualMove)
             clearPendingOurMove()
@@ -469,7 +575,7 @@ class GameStateTracker {
 
         val beforeMismatches = countMismatches(chessObs, game.occupancyMap())
 
-        // 3. Did a DIFFERENT legal move happen on our turn (e.g. user tapped manually or mis-tap landed on another legal square)?
+        // 3. Did a DIFFERENT legal move happen on our turn?
         if (beforeMismatches >= 2) {
             val observedAlternative = matchBestLegalMove(game, observations, chessObs)
             if (observedAlternative != null) {
@@ -486,28 +592,26 @@ class GameStateTracker {
             }
         }
 
-        // 4. Retry if board is still identical to pre-move and retry timeout elapsed
+        // 4. Hard expiry ALWAYS takes precedence over retries!
+        if ((nowMs - pendingOurMoveFirstDispatchedMs) >= OUR_MOVE_HARD_TIMEOUT_MS) {
+            clearPendingOurMove()
+            if (beforeMismatches <= 1) {
+                phase = Phase.OUR_TURN
+                return TrackerEvent.ResyncRequired
+            }
+            val startCheck = tryCheckFreshReset(observations, rect)
+            if (startCheck != null) return startCheck
+            phase = Phase.WAITING_GAME_START
+            return TrackerEvent.ResyncRequired
+        }
+
+        // 5. Retry if board is still identical to pre-move and retry interval elapsed
         if (beforeMismatches <= 1 && (nowMs - pendingOurMoveLastAttemptMs) >= OUR_MOVE_RETRY_TIMEOUT_MS) {
             pendingOurMoveRetries++
             if (pendingOurMoveRetries <= 3) {
                 pendingOurMoveLastAttemptMs = nowMs
                 return TrackerEvent.OurMoveNeedsRetry(move, pendingOurMoveRetries, rect)
             }
-        }
-
-        // 5. Hard overall confirmation deadline for ALL outcomes so we NEVER wait indefinitely
-        if ((nowMs - pendingOurMoveFirstDispatchedMs) >= OUR_MOVE_HARD_TIMEOUT_MS) {
-            clearPendingOurMove()
-            if (beforeMismatches <= 1) {
-                // Board stayed intact; return cleanly to OUR_TURN
-                phase = Phase.OUR_TURN
-                return TrackerEvent.Waiting
-            }
-            // Board diverged in an unrecognized way: check fresh game reset or suspend for resync
-            val startCheck = tryCheckFreshReset(observations, rect)
-            if (startCheck != null) return startCheck
-            phase = Phase.WAITING_GAME_START
-            return TrackerEvent.ResyncRequired
         }
 
         return TrackerEvent.Waiting
@@ -530,7 +634,6 @@ class GameStateTracker {
         val chessObs = mapObservationsToChessSquares(observations, playerColor, whiteLumThreshold)
         val unchangedMismatches = countMismatches(chessObs, game.occupancyMap())
 
-        // Priority 1: Nothing changed yet — still waiting for opponent
         if (unchangedMismatches == 0) {
             candidateOpponentMove = null
             candidateOpponentHits = 0
@@ -538,7 +641,6 @@ class GameStateTracker {
             return TrackerEvent.Waiting
         }
 
-        // Priority 2: Match a legal opponent move
         val detected = matchBestLegalMove(game, observations, chessObs)
         if (detected != null) {
             opponentMismatchStreak = 0
@@ -565,8 +667,6 @@ class GameStateTracker {
             return TrackerEvent.Waiting
         }
 
-        // Priority 3: Board diverged from current game and no legal opponent move matched ->
-        // check if a rematch / brand-new game started!
         opponentMismatchStreak++
         if (game.moveHistory.size >= 1 && unchangedMismatches >= 2) {
             val startCheck = tryCheckFreshReset(observations, rect)
@@ -576,11 +676,6 @@ class GameStateTracker {
         return TrackerEvent.Waiting
     }
 
-    /**
-     * Checks for a genuine rematch / fresh game reset when the board has ALREADY diverged
-     * from the current game position. Disallows 2-ply matches so live opening positions
-     * can never falsely trigger a reset.
-     */
     private fun tryCheckFreshReset(observations: Array<SquareObservation>, rect: BoardRect): TrackerEvent? {
         val prevPhase = phase
         val res = tryDetectNewGameStart(observations, rect, allowTwoPly = false)
@@ -592,10 +687,6 @@ class GameStateTracker {
         }
     }
 
-    /**
-     * Finds the unique legal move in [baseGame] that best matches the observed 64-square board.
-     * Handles quiet moves, captures, castling, en passant, and pawn promotions (using Move-0 templates).
-     */
     private fun matchBestLegalMove(
         baseGame: ChessGame,
         observations: Array<SquareObservation>,
@@ -605,8 +696,6 @@ class GameStateTracker {
         if (legalMoves.isEmpty()) return null
 
         val unchangedMismatches = countMismatches(chessObs, baseGame.occupancyMap())
-
-        // Group moves by (from, to) so promotion variants (q/r/b/n) don't cancel each other out as ties
         val byFromTo = legalMoves.groupBy { (it.from shl 6) or it.to }
 
         var bestGroup: List<Move>? = null
@@ -637,8 +726,6 @@ class GameStateTracker {
         if (!accepted) return null
 
         if (winners.size == 1) return winners[0]
-
-        // Pawn promotion disambiguation (Q vs R vs B vs N) using captured Move-0 templates!
         return disambiguatePromotion(winners, baseGame.sideToMove, observations)
     }
 
@@ -659,7 +746,6 @@ class GameStateTracker {
             val pt = m.promotion ?: continue
             val pieceId = Piece.of(moverColor, pt)
             val refTemplate = pieceTemplates[pieceId]
-            // Slight prior for Queen only to break near-identical ties
             val prior = if (pt == PieceType.QUEEN) 0.02f else 0f
             val sim = (if (refTemplate != null) {
                 SquareAnalyzer.templateSimilarity(observedTemplate, refTemplate)

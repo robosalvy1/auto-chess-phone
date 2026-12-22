@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
@@ -35,7 +36,6 @@ import com.autochess.config.InputMode
 import com.autochess.engine.EngineManager
 import com.autochess.overlay.OverlayManager
 import com.autochess.ui.MainActivity
-import com.autochess.vision.BoardLocator
 import com.autochess.vision.BoardRect
 import com.autochess.vision.GameStateTracker
 import com.autochess.vision.PixelBuffer
@@ -57,9 +57,14 @@ import kotlin.math.roundToInt
  * queries Stockfish (or Kotlin fallback), and dispatches strictly verified moves via
  * AutoChessAccessibilityService.
  *
- * All MediaProjection setup/resize/teardown mutations are serialized on the main thread and guarded
- * by a monotonic [sessionToken], preventing late callbacks from superseded sessions from tearing
- * down a replacement session.
+ * Lifecycle guarantees:
+ * - All MediaProjection setup/resize/teardown mutations run on the main thread with a monotonic
+ *   [activeSessionToken] and local leak-free ownership on exceptions.
+ * - Each [ImageReader] is bound to the exact [CaptureGeometry] that produced it, and the most
+ *   recent captured-content dimensions are retained across configuration changes.
+ * - Live games are preserved across device rotation / board relocations.
+ * - Every gesture stroke (including retries and promotions) rechecks pause, session token,
+ *   geometry version, focus generation, and live pre-move board state.
  */
 class ScreenCaptureService : Service() {
 
@@ -126,6 +131,13 @@ class ScreenCaptureService : Service() {
         val transformValid: Boolean
     )
 
+    /** Pairs an ImageReader with the exact CaptureGeometry + sessionToken that created it. */
+    private data class ReaderBinding(
+        val reader: ImageReader,
+        val geometry: CaptureGeometry,
+        val sessionToken: Long
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var prefs: AppPreferences
@@ -134,13 +146,15 @@ class ScreenCaptureService : Service() {
     private val tracker = GameStateTracker()
 
     private val captureLock = Any()
+    @Volatile
     private var activeSessionToken: Long = 0L
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
+    private var readerBinding: ReaderBinding? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private var lastReportedContentSize: Pair<Int, Int>? = null
 
     @Volatile
     private var geometry = CaptureGeometry(1080, 2400, 540, 1200, 420, transformValid = false)
@@ -178,7 +192,12 @@ class ScreenCaptureService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (mediaProjection != null) {
-            handleDisplayOrContentResize(contentWidth = null, contentHeight = null)
+            // Preserve the most recent captured-content dimensions so a configuration callback
+            // can NEVER re-enable a single-app cropped capture that was previously rejected!
+            handleDisplayOrContentResize(
+                contentWidth = lastReportedContentSize?.first,
+                contentHeight = lastReportedContentSize?.second
+            )
         }
     }
 
@@ -246,7 +265,6 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         stopLoop()
         releaseProjectionOnMain()
-        // Non-blocking teardown (process.destroyForcibly + background pipe close)
         engine.shutdown()
         overlayManager.dismissAll()
         serviceScope.cancel()
@@ -272,103 +290,113 @@ class ScreenCaptureService : Service() {
         val token = ++activeSessionToken
         val measured = measureRealDisplay()
         geometry = measured
+        lastReportedContentSize = null
         contentVisible = true
         geometryVersion.incrementAndGet()
 
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = try {
+        val localProjection = try {
             mgr.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
             Log.e(TAG, "getMediaProjection failed", e)
             return false
         } ?: return false
 
-        val thread = HandlerThread("AutoChessCapture-$token").apply { start() }
-        val handler = Handler(thread.looper)
+        var localCallback: MediaProjection.Callback? = null
+        var localThread: HandlerThread? = null
+        var localReader: ImageReader? = null
+        var localDisplay: VirtualDisplay? = null
+        var committed = false
 
-        val callback = object : MediaProjection.Callback() {
-            override fun onStop() {
-                mainHandler.post {
-                    if (token != activeSessionToken) {
-                        Log.d(TAG, "Ignoring late onStop for superseded session $token")
-                        return@post
-                    }
-                    Log.i(TAG, "MediaProjection stopped by system for active session $token")
-                    stopEverythingOnMain()
-                }
-            }
+        try {
+            localThread = HandlerThread("AutoChessCapture-$token").apply { start() }
+            val localHandler = Handler(localThread.looper)
 
-            override fun onCapturedContentResize(width: Int, height: Int) {
-                mainHandler.post {
-                    if (token != activeSessionToken) return@post
-                    handleDisplayOrContentResize(width, height)
-                }
-            }
-
-            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
-                mainHandler.post {
-                    if (token != activeSessionToken) return@post
-                    contentVisible = isVisible
-                    geometryVersion.incrementAndGet()
-                    if (!isVisible) {
-                        engine.stopSearch()
-                        overlayManager.dismissBoardHighlight()
+            localCallback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mainHandler.post {
+                        if (token != activeSessionToken) {
+                            Log.d(TAG, "Ignoring late onStop for superseded session $token")
+                            return@post
+                        }
+                        Log.i(TAG, "MediaProjection stopped by system for active session $token")
+                        stopEverythingOnMain()
                     }
                 }
-            }
-        }
 
-        return try {
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    mainHandler.post {
+                        if (token != activeSessionToken) return@post
+                        lastReportedContentSize = Pair(width, height)
+                        handleDisplayOrContentResize(width, height)
+                    }
+                }
+
+                override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                    mainHandler.post {
+                        if (token != activeSessionToken) return@post
+                        contentVisible = isVisible
+                        geometryVersion.incrementAndGet()
+                        if (!isVisible) {
+                            engine.stopSearch()
+                            overlayManager.dismissBoardHighlight()
+                        }
+                    }
+                }
+            }
+
             // Android 14+ REQUIRES registerCallback BEFORE createVirtualDisplay
-            projection.registerCallback(callback, mainHandler)
+            localProjection.registerCallback(localCallback, mainHandler)
 
-            val reader = ImageReader.newInstance(
+            localReader = ImageReader.newInstance(
                 measured.captureWidth,
                 measured.captureHeight,
                 PixelFormat.RGBA_8888,
                 2
             )
-            val display = projection.createVirtualDisplay(
+            localDisplay = localProjection.createVirtualDisplay(
                 "AutoChessVirtualDisplay",
                 measured.captureWidth,
                 measured.captureHeight,
                 measured.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
+                localReader.surface,
                 null,
-                handler
+                localHandler
             )
-            if (display == null) {
+            if (localDisplay == null) {
                 Log.e(TAG, "createVirtualDisplay returned null")
-                cleanupPartialSetup(projection, callback, null, reader, thread)
                 return false
             }
 
+            val binding = ReaderBinding(localReader, measured, token)
             synchronized(captureLock) {
-                mediaProjection = projection
-                projectionCallback = callback
-                virtualDisplay = display
-                imageReader = reader
-                captureThread = thread
-                captureHandler = handler
+                mediaProjection = localProjection
+                projectionCallback = localCallback
+                virtualDisplay = localDisplay
+                readerBinding = binding
+                captureThread = localThread
+                captureHandler = localHandler
             }
+            committed = true
             Log.i(
                 TAG,
                 "Capture initialized (session=$token): real=${measured.realWidth}x${measured.realHeight}, capture=${measured.captureWidth}x${measured.captureHeight}"
             )
-            true
+            return true
         } catch (e: Exception) {
             Log.e(TAG, "MediaProjection virtual display setup failed", e)
-            cleanupPartialSetup(projection, callback, virtualDisplay, imageReader, thread)
-            false
+            return false
+        } finally {
+            if (!committed) {
+                cleanupPartialSetup(localProjection, localCallback, localDisplay, localReader, localThread)
+            }
         }
     }
 
     private fun handleDisplayOrContentResize(contentWidth: Int?, contentHeight: Int?) {
         val measured = measureRealDisplay()
 
-        // If Android 14/15 reports captured content dimensions (e.g. single-app capture or rotation),
-        // verify the aspect ratio matches the full display so touch coordinates stay 1:1.
         val aspectMatchesFullDisplay = if (contentWidth != null && contentHeight != null && contentWidth > 0 && contentHeight > 0) {
             val contentAspect = contentWidth.toFloat() / contentHeight.toFloat()
             val displayAspect = measured.realWidth.toFloat() / measured.realHeight.toFloat()
@@ -378,12 +406,14 @@ class ScreenCaptureService : Service() {
         }
 
         val updated = measured.copy(transformValid = aspectMatchesFullDisplay)
-        val sizeChanged = updated.captureWidth != geometry.captureWidth || updated.captureHeight != geometry.captureHeight
+        val prevGeo = geometry
+        val sizeChanged = updated.captureWidth != prevGeo.captureWidth || updated.captureHeight != prevGeo.captureHeight
         geometry = updated
         geometryVersion.incrementAndGet()
         engine.stopSearch()
         overlayManager.dismissBoardHighlight()
-        tracker.resetToBoardSearch()
+        // Preserve any live game while reacquiring the board at the new geometry!
+        tracker.invalidateBoardGeometryForRelocation()
 
         if (!aspectMatchesFullDisplay) {
             Log.w(
@@ -403,9 +433,12 @@ class ScreenCaptureService : Service() {
         if (sizeChanged) {
             synchronized(captureLock) {
                 val vd = virtualDisplay ?: return
-                val oldReader = imageReader
+                val oldBinding = readerBinding
+                val token = activeSessionToken
+                var newReader: ImageReader? = null
+                var committed = false
                 try {
-                    val newReader = ImageReader.newInstance(
+                    newReader = ImageReader.newInstance(
                         updated.captureWidth,
                         updated.captureHeight,
                         PixelFormat.RGBA_8888,
@@ -413,13 +446,29 @@ class ScreenCaptureService : Service() {
                     )
                     vd.resize(updated.captureWidth, updated.captureHeight, updated.densityDpi)
                     vd.surface = newReader.surface
-                    imageReader = newReader
-                    oldReader?.close()
+                    readerBinding = ReaderBinding(newReader, updated, token)
+                    committed = true
                     Log.i(TAG, "Resized capture surface to ${updated.captureWidth}x${updated.captureHeight}")
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed resizing VirtualDisplay; suspending capture", e)
                     geometry = updated.copy(transformValid = false)
+                } finally {
+                    if (committed) {
+                        try {
+                            oldBinding?.reader?.close()
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        try {
+                            newReader?.close()
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
+            }
+        } else {
+            synchronized(captureLock) {
+                readerBinding = readerBinding?.copy(geometry = updated)
             }
         }
     }
@@ -443,7 +492,6 @@ class ScreenCaptureService : Service() {
             dpi = dm.densityDpi
         }
 
-        // Preserve exact integer scale ratio so sx == sy cleanly
         val scale = if (minOf(rw, rh) >= 900) 2 else 1
         val cw = (rw / scale).coerceAtLeast(360)
         val ch = (rh / scale).coerceAtLeast(360)
@@ -458,13 +506,15 @@ class ScreenCaptureService : Service() {
     }
 
     private fun captureFrame(): Pair<PixelBuffer, CaptureGeometry>? {
-        val geo = geometry
-        if (!geo.transformValid || !contentVisible) return null
+        if (!contentVisible) return null
 
         synchronized(captureLock) {
-            val reader = imageReader ?: return null
+            val binding = readerBinding ?: return null
+            val geo = binding.geometry
+            if (!geo.transformValid || binding.sessionToken != activeSessionToken) return null
+
             val image = try {
-                reader.acquireLatestImage()
+                binding.reader.acquireLatestImage()
             } catch (e: Exception) {
                 Log.w(TAG, "acquireLatestImage error", e)
                 return null
@@ -473,6 +523,10 @@ class ScreenCaptureService : Service() {
             try {
                 val imgW = image.width
                 val imgH = image.height
+                // Reject stale buffers whose dimensions disagree with the bound transform
+                if (imgW != geo.captureWidth || imgH != geo.captureHeight) {
+                    return null
+                }
                 val planes = image.planes
                 val buffer = planes[0].buffer
                 val pixelStride = planes[0].pixelStride
@@ -486,12 +540,7 @@ class ScreenCaptureService : Service() {
                 val pixels = IntArray(imgW * imgH)
                 bitmap.getPixels(pixels, 0, imgW, 0, 0, imgW, imgH)
                 bitmap.recycle()
-                val effectiveGeo = if (imgW == geo.captureWidth && imgH == geo.captureHeight) {
-                    geo
-                } else {
-                    geo.copy(captureWidth = imgW, captureHeight = imgH)
-                }
-                return Pair(PixelBuffer(imgW, imgH, pixels), effectiveGeo)
+                return Pair(PixelBuffer(imgW, imgH, pixels), geo)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed converting frame", e)
                 return null
@@ -570,7 +619,7 @@ class ScreenCaptureService : Service() {
                 }
                 val (frame, frameGeo) = captured
 
-                val event = tracker.onFrame(frame, System.currentTimeMillis())
+                val event = tracker.onFrame(frame, SystemClock.elapsedRealtime())
                 handleTrackerEvent(event, frameGeo, a11y)
 
                 val loopDelay = when (tracker.phase) {
@@ -649,23 +698,36 @@ class ScreenCaptureService : Service() {
             }
 
             is TrackerEvent.OurMoveNeedsRetry -> {
-                // Always verify fresh frame + latest tracker rect before retrying!
+                val retrySessionToken = activeSessionToken
+                val retryGeoVersion = geometryVersion.get()
+                val retryFocusGen = a11y.focusGeneration
+
+                // Require the fresh retry frame to STILL match the pre-move position so we NEVER
+                // replay a move that already landed between frames!
                 val fresh = captureFrame() ?: return
                 val (freshFrame, freshGeo) = fresh
-                val latestRect = tracker.boardRect ?: event.rect
-                if (!BoardLocator.verifyBoard(freshFrame, latestRect).isValid) {
-                    Log.w(TAG, "Skipping retry #${event.attempt}: board no longer valid")
+                val verifiedCaptureRect = tracker.verifyReadyForDispatch(freshFrame, tracker.game)
+                if (verifiedCaptureRect == null) {
+                    Log.i(TAG, "Skipping retry #${event.attempt}: board already moved or invalidated")
                     return
                 }
-                val screenRect = toScreenRect(latestRect, freshGeo) ?: return
-                if (!a11y.isChessAppInForeground()) return
-                val focusGen = a11y.focusGeneration
+                val screenRect = toScreenRect(verifiedCaptureRect, freshGeo) ?: return
+                val strokeGuard = buildStrokeGuard(retrySessionToken, retryGeoVersion)
+                if (!strokeGuard() || !a11y.isChessAppInForeground()) return
 
                 Log.w(TAG, "Move ${event.move} did not land yet — retry #${event.attempt}")
                 val forceDrag = (prefs.inputMode == InputMode.AUTO && event.attempt >= 2) ||
                     prefs.inputMode == InputMode.DRAG
                 overlayManager.dismissBoardHighlight()
-                executeMoveGesture(event.move, tracker.playerColor, screenRect, a11y, forceDrag, focusGen)
+                executeMoveGesture(
+                    move = event.move,
+                    playerColor = tracker.playerColor,
+                    screenRect = screenRect,
+                    a11y = a11y,
+                    useDrag = forceDrag,
+                    expectedFocusGen = retryFocusGen,
+                    strokeGuard = strokeGuard
+                )
             }
 
             is TrackerEvent.OpponentMoved -> {
@@ -708,8 +770,8 @@ class ScreenCaptureService : Service() {
             is TrackerEvent.ResyncRequired -> {
                 AutoPlayRuntime.update {
                     it.copy(
-                        statusText = "Board changed",
-                        detailText = "Waiting for new game",
+                        statusText = "Board resyncing",
+                        detailText = "Checking board state",
                         tone = HudTone.WATCHING
                     )
                 }
@@ -719,14 +781,25 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun buildStrokeGuard(expectedSessionToken: Long, expectedGeoVersion: Long): () -> Boolean = {
+        !userPaused &&
+            chessAppForeground &&
+            contentVisible &&
+            geometry.transformValid &&
+            activeSessionToken == expectedSessionToken &&
+            geometryVersion.get() == expectedGeoVersion
+    }
+
     private suspend fun computeAndExecuteMove(
         gameSnapshot: ChessGame,
         playerColor: PieceColor,
         a11y: AutoChessAccessibilityService
     ) {
         isThinking = true
+        val startSessionToken = activeSessionToken
         val startGeoVersion = geometryVersion.get()
         val startFocusGen = a11y.focusGeneration
+        val strokeGuard = buildStrokeGuard(startSessionToken, startGeoVersion)
         try {
             val sideLabel = if (playerColor == PieceColor.WHITE) "White" else "Black"
             AutoPlayRuntime.update {
@@ -743,11 +816,8 @@ class ScreenCaptureService : Service() {
                 return
             }
 
-            if (userPaused || !chessAppForeground || !contentVisible || !geometry.transformValid) {
-                return
-            }
-            if (geometryVersion.get() != startGeoVersion || a11y.focusGeneration != startFocusGen || !a11y.isChessAppInForeground()) {
-                Log.w(TAG, "Aborting move dispatch: focus or capture geometry changed during search")
+            if (!strokeGuard() || a11y.focusGeneration != startFocusGen || !a11y.isChessAppInForeground()) {
+                Log.w(TAG, "Aborting move dispatch: pause, session, focus, or geometry changed during search")
                 return
             }
 
@@ -773,13 +843,8 @@ class ScreenCaptureService : Service() {
                 delay(moveDelay)
             }
 
-            // Fresh pre-dispatch verification: confirm window focus, geometry, board lock, AND
-            // board position are still intact immediately before touching the screen!
-            if (userPaused || !chessAppForeground || !contentVisible || !geometry.transformValid) {
-                return
-            }
-            if (geometryVersion.get() != startGeoVersion || a11y.focusGeneration != startFocusGen || !a11y.isChessAppInForeground()) {
-                Log.w(TAG, "Aborting move dispatch after delay: focus or geometry changed")
+            if (!strokeGuard() || a11y.focusGeneration != startFocusGen || !a11y.isChessAppInForeground()) {
+                Log.w(TAG, "Aborting move dispatch after delay: pause, session, focus, or geometry changed")
                 return
             }
 
@@ -792,7 +857,6 @@ class ScreenCaptureService : Service() {
             }
             val screenRect = toScreenRect(verifiedCaptureRect, freshGeo) ?: return
 
-            // Clear board outline before dispatching touch so nothing overlaps the board
             overlayManager.dismissBoardHighlight()
 
             val useDrag = prefs.inputMode == InputMode.DRAG
@@ -802,10 +866,11 @@ class ScreenCaptureService : Service() {
                 screenRect = screenRect,
                 a11y = a11y,
                 useDrag = useDrag,
-                expectedFocusGen = startFocusGen
+                expectedFocusGen = startFocusGen,
+                strokeGuard = strokeGuard
             )
             if (dispatched) {
-                tracker.notifyOurMoveDispatched(result.bestMove, System.currentTimeMillis())
+                tracker.notifyOurMoveDispatched(result.bestMove, SystemClock.elapsedRealtime())
                 delay(240)
             }
         } finally {
@@ -819,24 +884,50 @@ class ScreenCaptureService : Service() {
         screenRect: BoardRect,
         a11y: AutoChessAccessibilityService,
         useDrag: Boolean,
-        expectedFocusGen: Long
+        expectedFocusGen: Long,
+        strokeGuard: () -> Boolean
     ): Boolean {
         val (fromX, fromY) = screenRect.squareCenter(move.from, playerColor)
         val (toX, toY) = screenRect.squareCenter(move.to, playerColor)
 
         val ok = if (useDrag) {
-            a11y.performDragMove(fromX, fromY, toX, toY, expectedFocusGen = expectedFocusGen)
+            a11y.performDragMove(
+                fromX, fromY, toX, toY,
+                expectedFocusGen = expectedFocusGen,
+                preStrokeGuard = strokeGuard
+            )
         } else {
-            a11y.performTapMove(fromX, fromY, toX, toY, expectedFocusGen = expectedFocusGen)
+            a11y.performTapMove(
+                fromX, fromY, toX, toY,
+                expectedFocusGen = expectedFocusGen,
+                preStrokeGuard = strokeGuard
+            )
         }
 
         if (!ok) return false
 
         if (move.promotion != null) {
             delay(240)
-            if (!contentVisible || !geometry.transformValid) return false
-            val (px, py) = screenRect.promotionTapCenter(move.to, move.promotion, playerColor)
-            a11y.tap(px, py, expectedFocusGen = expectedFocusGen)
+            if (!strokeGuard()) return false
+            val freshPromo = captureFrame() ?: return false
+            val (promoFrame, promoGeo) = freshPromo
+            // If auto-queen already completed the promotion on screen, skip tapping a nonexistent picker!
+            if (tracker.isPromotionAlreadyCompleted(promoFrame, move)) {
+                return true
+            }
+            // Verify picker is actually open on the promotion file before tapping
+            if (!tracker.isPromotionPickerLikelyVisible(promoFrame, move)) {
+                Log.w(TAG, "Promotion picker not visible; deferring to confirmation/retry")
+                return false
+            }
+            val latestCaptureRect = tracker.boardRect ?: return false
+            val freshScreenRect = toScreenRect(latestCaptureRect, promoGeo) ?: return false
+            val (px, py) = freshScreenRect.promotionTapCenter(move.to, move.promotion, playerColor)
+            return a11y.tap(
+                px, py,
+                expectedFocusGen = expectedFocusGen,
+                preStrokeGuard = strokeGuard
+            )
         }
         return true
     }
@@ -898,6 +989,7 @@ class ScreenCaptureService : Service() {
 
     private fun releaseProjectionOnMain() {
         activeSessionToken++
+        lastReportedContentSize = null
         val proj: MediaProjection?
         val cb: MediaProjection.Callback?
         val vd: VirtualDisplay?
@@ -907,12 +999,12 @@ class ScreenCaptureService : Service() {
             proj = mediaProjection
             cb = projectionCallback
             vd = virtualDisplay
-            ir = imageReader
+            ir = readerBinding?.reader
             thread = captureThread
             mediaProjection = null
             projectionCallback = null
             virtualDisplay = null
-            imageReader = null
+            readerBinding = null
             captureThread = null
             captureHandler = null
         }

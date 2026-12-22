@@ -75,8 +75,8 @@ class AutoChessAccessibilityService : AccessibilityService() {
         if (event == null) return
 
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            // Re-check whether a system shade/IME/dialog just opened or closed over Chess.com
-            val obscuredNow = hasObscuringSystemOrImeWindow()
+            val chessVerified = isWatchedChessWindowPositivelyActive()
+            val obscuredNow = !chessVerified
             if (obscuredNow != systemOverlayObscuring) {
                 systemOverlayObscuring = obscuredNow
                 focusGenerationCounter.incrementAndGet()
@@ -88,16 +88,14 @@ class AutoChessAccessibilityService : AccessibilityService() {
 
         val pkg = event.packageName?.toString() ?: return
 
-        // Handle transient system UI (Quick Settings, notification shade, permission dialog, keyboard):
-        // Do NOT reset the user's Chess.com session visit, BUT DO immediately block gestures!
+        // Transient system UI (Quick Settings, notification shade, permission dialog, IME):
+        // Keep the user's Chess.com session visit intact, but immediately block gestures!
         if (pkg in TRANSIENT_OVERLAY_PACKAGES) {
             systemOverlayObscuring = true
             focusGenerationCounter.incrementAndGet()
             return
         }
 
-        // Do not treat our own transparent MediaProjection dialog as leaving Chess.com,
-        // but DO mark gestures blocked while the consent dialog is visible.
         if (pkg == packageName && AutoPlayRuntime.isAwaitingProjectionConsent) {
             systemOverlayObscuring = true
             focusGenerationCounter.incrementAndGet()
@@ -110,7 +108,7 @@ class AutoChessAccessibilityService : AccessibilityService() {
         if (isChess) {
             val justEntered = !inChessAppSession
             inChessAppSession = true
-            systemOverlayObscuring = hasObscuringSystemOrImeWindow()
+            systemOverlayObscuring = !isWatchedChessWindowPositivelyActive()
             focusGenerationCounter.incrementAndGet()
 
             if (justEntered) {
@@ -174,65 +172,73 @@ class AutoChessAccessibilityService : AccessibilityService() {
     /**
      * Strict gesture safety check:
      * - Chess app session is active and foreground package is a watched chess app
-     * - No System UI shade (Quick Settings / Notifications / Permission dialog) or IME is open
-     * - Interactive window inspection confirms no active/focused system or foreign app window
+     * - Interactive window lookup succeeds AND positively identifies a watched chess app window
+     * - No active/focused System UI shade, dialog, IME, or foreign application window is present
+     * - An empty or failed window lookup blocks gesture dispatch (fail-closed)
      */
     fun isChessAppInForeground(): Boolean {
         if (!inChessAppSession || systemOverlayObscuring) return false
         if (AutoPlayRuntime.isAwaitingProjectionConsent) return false
         val pkg = AutoPlayRuntime.currentForegroundPackage
         if (!prefs.isWatchedChessPackage(pkg)) return false
-        if (hasObscuringSystemOrImeWindow()) return false
-        return true
+        return isWatchedChessWindowPositivelyActive()
     }
 
-    private fun hasObscuringSystemOrImeWindow(): Boolean {
+    private fun isWatchedChessWindowPositivelyActive(): Boolean {
         val winList = try {
             windows
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Interactive windows lookup failed; failing closed", e)
             return false
-        } ?: return false
+        }
+        if (winList.isNullOrEmpty()) return false
 
-        var focusedNonChess = false
+        var chessWindowActive = false
         for (w in winList) {
             when (w.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> return true
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> return false
                 AccessibilityWindowInfo.TYPE_SYSTEM -> {
-                    // Quick Settings, notification shade, volume/power menus, or permission dialogs
-                    // report TYPE_SYSTEM with focus or active state.
-                    if (w.isFocused || w.isActive) return true
+                    if (w.isFocused || w.isActive) return false
                 }
                 AccessibilityWindowInfo.TYPE_APPLICATION -> {
-                    if (w.isFocused && w.isActive) {
-                        val titlePkg = w.root?.packageName?.toString()
-                        if (titlePkg != null && titlePkg != packageName && !prefs.isWatchedChessPackage(titlePkg)) {
-                            focusedNonChess = true
+                    val root = try {
+                        w.root
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val winPkg = try {
+                        root?.packageName?.toString()
+                    } finally {
+                        try {
+                            @Suppress("DEPRECATION")
+                            root?.recycle()
+                        } catch (_: Exception) {
                         }
+                    }
+
+                    if (winPkg != null && prefs.isWatchedChessPackage(winPkg) && (w.isActive || w.isFocused)) {
+                        chessWindowActive = true
+                    } else if ((w.isFocused || w.isActive) && winPkg != null && winPkg != packageName) {
+                        return false
                     }
                 }
             }
         }
-        return focusedNonChess
+        return chessWindowActive
     }
 
     /**
-     * Dispatches a single tap at (x, y). Always verifies a chess app is actively focused and
-     * (when provided) matches [expectedFocusGen] so focus changes during search abort dispatch.
+     * Dispatches a single tap at (x, y). Always verifies a chess app is positively active,
+     * matches [expectedFocusGen], and passes [preStrokeGuard] right before injecting touch.
      */
     suspend fun tap(
         x: Float,
         y: Float,
         durationMs: Long = 45L,
-        expectedFocusGen: Long? = null
+        expectedFocusGen: Long? = null,
+        preStrokeGuard: (() -> Boolean)? = null
     ): Boolean {
-        if (!isChessAppInForeground()) {
-            Log.w(TAG, "Refusing tap: chess app not safely in foreground (${AutoPlayRuntime.currentForegroundPackage})")
-            return false
-        }
-        if (expectedFocusGen != null && focusGenerationCounter.get() != expectedFocusGen) {
-            Log.w(TAG, "Refusing tap: window focus changed during move preparation")
-            return false
-        }
+        if (!canDispatchNow(expectedFocusGen, preStrokeGuard)) return false
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
@@ -240,17 +246,21 @@ class AutoChessAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Performs a tap-from then tap-to chess move, re-verifying focus before BOTH taps.
+     * Performs a tap-from then tap-to chess move, re-verifying focus, pause, session,
+     * and capture geometry immediately before BOTH taps.
      */
     suspend fun performTapMove(
         fromX: Float, fromY: Float,
         toX: Float, toY: Float,
         betweenTapDelayMs: Long = 110L,
-        expectedFocusGen: Long? = null
+        expectedFocusGen: Long? = null,
+        preStrokeGuard: (() -> Boolean)? = null
     ): Boolean {
-        if (!tap(fromX, fromY, expectedFocusGen = expectedFocusGen)) return false
+        if (!tap(fromX, fromY, expectedFocusGen = expectedFocusGen, preStrokeGuard = preStrokeGuard)) {
+            return false
+        }
         delay(betweenTapDelayMs)
-        return tap(toX, toY, expectedFocusGen = expectedFocusGen)
+        return tap(toX, toY, expectedFocusGen = expectedFocusGen, preStrokeGuard = preStrokeGuard)
     }
 
     /**
@@ -260,16 +270,10 @@ class AutoChessAccessibilityService : AccessibilityService() {
         fromX: Float, fromY: Float,
         toX: Float, toY: Float,
         durationMs: Long = 220L,
-        expectedFocusGen: Long? = null
+        expectedFocusGen: Long? = null,
+        preStrokeGuard: (() -> Boolean)? = null
     ): Boolean {
-        if (!isChessAppInForeground()) {
-            Log.w(TAG, "Refusing drag: chess app not safely in foreground (${AutoPlayRuntime.currentForegroundPackage})")
-            return false
-        }
-        if (expectedFocusGen != null && focusGenerationCounter.get() != expectedFocusGen) {
-            Log.w(TAG, "Refusing drag: window focus changed during move preparation")
-            return false
-        }
+        if (!canDispatchNow(expectedFocusGen, preStrokeGuard)) return false
         val path = Path().apply {
             moveTo(fromX, fromY)
             lineTo(toX, toY)
@@ -277,6 +281,22 @@ class AutoChessAccessibilityService : AccessibilityService() {
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGestureSuspend(gesture)
+    }
+
+    private fun canDispatchNow(expectedFocusGen: Long?, preStrokeGuard: (() -> Boolean)?): Boolean {
+        if (!isChessAppInForeground()) {
+            Log.w(TAG, "Refusing gesture: chess window not positively active (${AutoPlayRuntime.currentForegroundPackage})")
+            return false
+        }
+        if (expectedFocusGen != null && focusGenerationCounter.get() != expectedFocusGen) {
+            Log.w(TAG, "Refusing gesture: window focus changed during move preparation")
+            return false
+        }
+        if (preStrokeGuard != null && !preStrokeGuard()) {
+            Log.w(TAG, "Refusing gesture: pre-stroke guard failed (paused/resized/session changed)")
+            return false
+        }
+        return true
     }
 
     private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean {

@@ -128,6 +128,7 @@ class KotlinFallbackEngine : ChessEngine {
             var bestScore = 0
             var completedDepth = 0
 
+            val rootKey = game.positionKey()
             for (depth in 1..7) {
                 var iterBest: Move? = null
                 var iterBestScore = -INF
@@ -138,7 +139,8 @@ class KotlinFallbackEngine : ChessEngine {
                 for (move in ordered) {
                     val child = game.copy()
                     child.makeMove(move)
-                    val score = -negamax(child, depth - 1, -beta, -alpha, 1)
+                    val searchPath = HashSet<String>(16).apply { add(rootKey) }
+                    val score = -negamax(child, depth - 1, -beta, -alpha, 1, searchPath)
                     if (isTimeUp()) break
                     if (score > iterBestScore) {
                         iterBestScore = score
@@ -188,7 +190,14 @@ class KotlinFallbackEngine : ChessEngine {
         return false
     }
 
-    private fun negamax(game: ChessGame, depth: Int, alphaInit: Int, beta: Int, ply: Int): Int {
+    private fun negamax(
+        game: ChessGame,
+        depth: Int,
+        alphaInit: Int,
+        beta: Int,
+        ply: Int,
+        searchPathKeys: MutableSet<String>
+    ): Int {
         nodes++
         if (isTimeUp()) return 0
 
@@ -197,30 +206,47 @@ class KotlinFallbackEngine : ChessEngine {
             return if (game.isInCheck(game.sideToMove)) -MATE_SCORE + ply else 0
         }
         if (game.halfMoveClock >= 100) return 0
-        if (ply > 0 && game.repetitionCount() >= 2) return 0
+        val key = game.positionKey()
+        // Game-history threefold repetition OR an in-search cycle along the current search branch
+        if (ply > 0 && (game.isThreefoldRepetition() || key in searchPathKeys)) return 0
 
         if (depth <= 0) {
-            return quiescence(game, alphaInit, beta, ply, 0)
+            return quiescence(game, alphaInit, beta, ply, 0, searchPathKeys)
         }
 
+        searchPathKeys.add(key)
         var alpha = alphaInit
-        val ordered = orderMoves(game, legal, null)
-        for (move in ordered) {
-            val child = game.copy()
-            child.makeMove(move)
-            val score = -negamax(child, depth - 1, -beta, -alpha, ply + 1)
-            if (isTimeUp()) return 0
-            if (score >= beta) return beta
-            if (score > alpha) alpha = score
+        try {
+            val ordered = orderMoves(game, legal, null)
+            for (move in ordered) {
+                val child = game.copy()
+                child.makeMove(move)
+                val score = -negamax(child, depth - 1, -beta, -alpha, ply + 1, searchPathKeys)
+                if (isTimeUp()) return 0
+                if (score >= beta) return beta
+                if (score > alpha) alpha = score
+            }
+        } finally {
+            searchPathKeys.remove(key)
         }
         return alpha
     }
 
-    private fun quiescence(game: ChessGame, alphaInit: Int, beta: Int, ply: Int, qPly: Int): Int {
+    private fun quiescence(
+        game: ChessGame,
+        alphaInit: Int,
+        beta: Int,
+        ply: Int,
+        qPly: Int,
+        searchPathKeys: MutableSet<String>
+    ): Int {
         nodes++
         if (isTimeUp()) return 0
 
-        if (game.halfMoveClock >= 100 || (ply > 0 && game.repetitionCount() >= 2)) return 0
+        val key = game.positionKey()
+        if (game.halfMoveClock >= 100 || (ply > 0 && (game.isThreefoldRepetition() || key in searchPathKeys))) {
+            return 0
+        }
 
         val legal = game.generateLegalMoves()
         val inCheck = game.isInCheck(game.sideToMove)
@@ -238,17 +264,22 @@ class KotlinFallbackEngine : ChessEngine {
             return evaluate(game)
         }
 
-        // When in check, search ALL legal evasions (including quiet king/block moves);
-        // otherwise search only captures and promotions.
-        val candidates = if (inCheck) legal else legal.filter { it.isCapture || it.promotion != null }
-        val ordered = orderMoves(game, candidates, null)
-        for (move in ordered) {
-            val child = game.copy()
-            child.makeMove(move)
-            val score = -quiescence(child, -beta, -alpha, ply + 1, qPly + 1)
-            if (isTimeUp()) return 0
-            if (score >= beta) return beta
-            if (score > alpha) alpha = score
+        searchPathKeys.add(key)
+        try {
+            // When in check, search ALL legal evasions (including quiet king/block moves);
+            // otherwise search only captures and promotions.
+            val candidates = if (inCheck) legal else legal.filter { it.isCapture || it.promotion != null }
+            val ordered = orderMoves(game, candidates, null)
+            for (move in ordered) {
+                val child = game.copy()
+                child.makeMove(move)
+                val score = -quiescence(child, -beta, -alpha, ply + 1, qPly + 1, searchPathKeys)
+                if (isTimeUp()) return 0
+                if (score >= beta) return beta
+                if (score > alpha) alpha = score
+            }
+        } finally {
+            searchPathKeys.remove(key)
         }
         return alpha
     }
