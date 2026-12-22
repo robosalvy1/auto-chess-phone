@@ -6,16 +6,18 @@ import android.content.Intent
 import android.graphics.Path
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import com.autochess.config.AppPreferences
 import com.autochess.overlay.OverlayManager
 import com.autochess.ui.ProjectionPermissionActivity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Watches for Chess.com (and optionally Lichess) opening on the user's phone,
  * pops up the "Play this game automatically?" overlay prompt, and dispatches
- * verified board touch gestures when auto-play is active.
+ * strictly focus-verified board touch gestures when auto-play is active.
  */
 class AutoChessAccessibilityService : AccessibilityService() {
 
@@ -26,7 +28,7 @@ class AutoChessAccessibilityService : AccessibilityService() {
         var instance: AutoChessAccessibilityService? = null
             private set
 
-        private val TRANSIENT_SYSTEM_PACKAGES = setOf(
+        private val TRANSIENT_OVERLAY_PACKAGES = setOf(
             "com.android.systemui",
             "com.android.permissioncontroller",
             "com.google.android.permissioncontroller",
@@ -41,9 +43,13 @@ class AutoChessAccessibilityService : AccessibilityService() {
     lateinit var overlayManager: OverlayManager
         private set
 
-    private var inChessApp = false
+    private var inChessAppSession = false
+    @Volatile
+    private var systemOverlayObscuring = false
     private var dismissedForCurrentVisit = false
-    private var lastChessPackage: String? = null
+    private val focusGenerationCounter = AtomicLong(0L)
+
+    val focusGeneration: Long get() = focusGenerationCounter.get()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -67,13 +73,34 @@ class AutoChessAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            // Re-check whether a system shade/IME/dialog just opened or closed over Chess.com
+            val obscuredNow = hasObscuringSystemOrImeWindow()
+            if (obscuredNow != systemOverlayObscuring) {
+                systemOverlayObscuring = obscuredNow
+                focusGenerationCounter.incrementAndGet()
+            }
+            return
+        }
+
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
 
         val pkg = event.packageName?.toString() ?: return
-        if (pkg in TRANSIENT_SYSTEM_PACKAGES) return
 
-        // Do not treat our own transparent MediaProjection permission dialog as "leaving Chess.com"
+        // Handle transient system UI (Quick Settings, notification shade, permission dialog, keyboard):
+        // Do NOT reset the user's Chess.com session visit, BUT DO immediately block gestures!
+        if (pkg in TRANSIENT_OVERLAY_PACKAGES) {
+            systemOverlayObscuring = true
+            focusGenerationCounter.incrementAndGet()
+            return
+        }
+
+        // Do not treat our own transparent MediaProjection dialog as leaving Chess.com,
+        // but DO mark gestures blocked while the consent dialog is visible.
         if (pkg == packageName && AutoPlayRuntime.isAwaitingProjectionConsent) {
+            systemOverlayObscuring = true
+            focusGenerationCounter.incrementAndGet()
             return
         }
 
@@ -81,16 +108,19 @@ class AutoChessAccessibilityService : AccessibilityService() {
         val isChess = prefs.isWatchedChessPackage(pkg)
 
         if (isChess) {
-            lastChessPackage = pkg
-            val justEntered = !inChessApp
-            inChessApp = true
+            val justEntered = !inChessAppSession
+            inChessAppSession = true
+            systemOverlayObscuring = hasObscuringSystemOrImeWindow()
+            focusGenerationCounter.incrementAndGet()
 
             if (justEntered) {
                 onEnteredChessApp(pkg)
             }
         } else {
-            if (inChessApp) {
-                inChessApp = false
+            focusGenerationCounter.incrementAndGet()
+            if (inChessAppSession) {
+                inChessAppSession = false
+                systemOverlayObscuring = false
                 dismissedForCurrentVisit = false
                 onLeftChessApp()
             }
@@ -102,7 +132,6 @@ class AutoChessAccessibilityService : AccessibilityService() {
 
         val state = AutoPlayRuntime.state.value
         if (state.autoPlayActive) {
-            // Auto-play was already active and auto-paused when user briefly switched apps -> resume!
             ScreenCaptureService.setAppInForeground(this, true)
             return
         }
@@ -117,7 +146,6 @@ class AutoChessAccessibilityService : AccessibilityService() {
                 onNo = { dismissedForCurrentVisit = true }
             )
         } else if (state.captureReady) {
-            // User turned off "Ask on open" and already pre-armed capture -> start immediately
             activateAutoPlayFromOverlay()
         }
     }
@@ -143,17 +171,66 @@ class AutoChessAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Strict gesture safety check:
+     * - Chess app session is active and foreground package is a watched chess app
+     * - No System UI shade (Quick Settings / Notifications / Permission dialog) or IME is open
+     * - Interactive window inspection confirms no active/focused system or foreign app window
+     */
     fun isChessAppInForeground(): Boolean {
+        if (!inChessAppSession || systemOverlayObscuring) return false
+        if (AutoPlayRuntime.isAwaitingProjectionConsent) return false
         val pkg = AutoPlayRuntime.currentForegroundPackage
-        return inChessApp && prefs.isWatchedChessPackage(pkg)
+        if (!prefs.isWatchedChessPackage(pkg)) return false
+        if (hasObscuringSystemOrImeWindow()) return false
+        return true
+    }
+
+    private fun hasObscuringSystemOrImeWindow(): Boolean {
+        val winList = try {
+            windows
+        } catch (_: Exception) {
+            return false
+        } ?: return false
+
+        var focusedNonChess = false
+        for (w in winList) {
+            when (w.type) {
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> return true
+                AccessibilityWindowInfo.TYPE_SYSTEM -> {
+                    // Quick Settings, notification shade, volume/power menus, or permission dialogs
+                    // report TYPE_SYSTEM with focus or active state.
+                    if (w.isFocused || w.isActive) return true
+                }
+                AccessibilityWindowInfo.TYPE_APPLICATION -> {
+                    if (w.isFocused && w.isActive) {
+                        val titlePkg = w.root?.packageName?.toString()
+                        if (titlePkg != null && titlePkg != packageName && !prefs.isWatchedChessPackage(titlePkg)) {
+                            focusedNonChess = true
+                        }
+                    }
+                }
+            }
+        }
+        return focusedNonChess
     }
 
     /**
-     * Dispatches a single tap at (x, y). Always verifies a chess app is in foreground first.
+     * Dispatches a single tap at (x, y). Always verifies a chess app is actively focused and
+     * (when provided) matches [expectedFocusGen] so focus changes during search abort dispatch.
      */
-    suspend fun tap(x: Float, y: Float, durationMs: Long = 45L): Boolean {
+    suspend fun tap(
+        x: Float,
+        y: Float,
+        durationMs: Long = 45L,
+        expectedFocusGen: Long? = null
+    ): Boolean {
         if (!isChessAppInForeground()) {
-            Log.w(TAG, "Refusing tap: chess app not in foreground (${AutoPlayRuntime.currentForegroundPackage})")
+            Log.w(TAG, "Refusing tap: chess app not safely in foreground (${AutoPlayRuntime.currentForegroundPackage})")
+            return false
+        }
+        if (expectedFocusGen != null && focusGenerationCounter.get() != expectedFocusGen) {
+            Log.w(TAG, "Refusing tap: window focus changed during move preparation")
             return false
         }
         val path = Path().apply { moveTo(x, y) }
@@ -163,16 +240,17 @@ class AutoChessAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Performs a reliable tap-from then tap-to chess move.
+     * Performs a tap-from then tap-to chess move, re-verifying focus before BOTH taps.
      */
     suspend fun performTapMove(
         fromX: Float, fromY: Float,
         toX: Float, toY: Float,
-        betweenTapDelayMs: Long = 110L
+        betweenTapDelayMs: Long = 110L,
+        expectedFocusGen: Long? = null
     ): Boolean {
-        if (!tap(fromX, fromY)) return false
+        if (!tap(fromX, fromY, expectedFocusGen = expectedFocusGen)) return false
         delay(betweenTapDelayMs)
-        return tap(toX, toY)
+        return tap(toX, toY, expectedFocusGen = expectedFocusGen)
     }
 
     /**
@@ -181,10 +259,15 @@ class AutoChessAccessibilityService : AccessibilityService() {
     suspend fun performDragMove(
         fromX: Float, fromY: Float,
         toX: Float, toY: Float,
-        durationMs: Long = 220L
+        durationMs: Long = 220L,
+        expectedFocusGen: Long? = null
     ): Boolean {
         if (!isChessAppInForeground()) {
-            Log.w(TAG, "Refusing drag: chess app not in foreground (${AutoPlayRuntime.currentForegroundPackage})")
+            Log.w(TAG, "Refusing drag: chess app not safely in foreground (${AutoPlayRuntime.currentForegroundPackage})")
+            return false
+        }
+        if (expectedFocusGen != null && focusGenerationCounter.get() != expectedFocusGen) {
+            Log.w(TAG, "Refusing drag: window focus changed during move preparation")
             return false
         }
         val path = Path().apply {

@@ -197,9 +197,10 @@ class KotlinFallbackEngine : ChessEngine {
             return if (game.isInCheck(game.sideToMove)) -MATE_SCORE + ply else 0
         }
         if (game.halfMoveClock >= 100) return 0
+        if (ply > 0 && game.repetitionCount() >= 2) return 0
 
         if (depth <= 0) {
-            return quiescence(game, alphaInit, beta, 0)
+            return quiescence(game, alphaInit, beta, ply, 0)
         }
 
         var alpha = alphaInit
@@ -215,21 +216,36 @@ class KotlinFallbackEngine : ChessEngine {
         return alpha
     }
 
-    private fun quiescence(game: ChessGame, alphaInit: Int, beta: Int, qPly: Int): Int {
+    private fun quiescence(game: ChessGame, alphaInit: Int, beta: Int, ply: Int, qPly: Int): Int {
         nodes++
         if (isTimeUp()) return 0
 
-        val standPat = evaluate(game)
-        if (standPat >= beta) return beta
-        var alpha = max(alphaInit, standPat)
-        if (qPly >= 4) return alpha
+        if (game.halfMoveClock >= 100 || (ply > 0 && game.repetitionCount() >= 2)) return 0
 
-        val captures = game.generateLegalMoves().filter { it.isCapture || it.promotion != null }
-        val ordered = orderMoves(game, captures, null)
+        val legal = game.generateLegalMoves()
+        val inCheck = game.isInCheck(game.sideToMove)
+        if (legal.isEmpty()) {
+            return if (inCheck) -MATE_SCORE + ply else 0
+        }
+
+        var alpha = alphaInit
+        if (!inCheck) {
+            val standPat = evaluate(game)
+            if (standPat >= beta) return beta
+            alpha = max(alpha, standPat)
+            if (qPly >= 4) return alpha
+        } else if (qPly >= 6) {
+            return evaluate(game)
+        }
+
+        // When in check, search ALL legal evasions (including quiet king/block moves);
+        // otherwise search only captures and promotions.
+        val candidates = if (inCheck) legal else legal.filter { it.isCapture || it.promotion != null }
+        val ordered = orderMoves(game, candidates, null)
         for (move in ordered) {
             val child = game.copy()
             child.makeMove(move)
-            val score = -quiescence(child, -beta, -alpha, qPly + 1)
+            val score = -quiescence(child, -beta, -alpha, ply + 1, qPly + 1)
             if (isTimeUp()) return 0
             if (score >= beta) return beta
             if (score > alpha) alpha = score

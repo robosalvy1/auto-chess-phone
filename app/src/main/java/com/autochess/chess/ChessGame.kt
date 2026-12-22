@@ -171,11 +171,61 @@ class ChessGame private constructor(
         return sb.toString()
     }
 
-    private fun positionKey(): String {
-        val fen = toFen()
-        val parts = fen.split(' ')
-        return "${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]}"
+    private fun hasLegalEnPassantCapture(): Boolean {
+        if (enPassantSquare == -1) return false
+        val epFile = Square.fileOf(enPassantSquare)
+        val epRank = Square.rankOf(enPassantSquare)
+        val pawnRank = if (sideToMove == PieceColor.WHITE) epRank - 1 else epRank + 1
+        if (pawnRank !in 0..7) return false
+        val ourPawn = if (sideToMove == PieceColor.WHITE) Piece.WP else Piece.BP
+
+        var candidateExists = false
+        if (epFile > 0 && board[Square.of(epFile - 1, pawnRank)] == ourPawn) candidateExists = true
+        if (epFile < 7 && board[Square.of(epFile + 1, pawnRank)] == ourPawn) candidateExists = true
+        if (!candidateExists) return false
+
+        // Must verify legality (e.g., exclude horizontally pinned en passant captures)
+        return generateLegalMoves().any { it.isEnPassant }
     }
+
+    private fun positionKey(): String {
+        val sb = StringBuilder(72)
+        for (rank in 7 downTo 0) {
+            var empty = 0
+            for (file in 0..7) {
+                val p = board[Square.of(file, rank)]
+                if (p == Piece.EMPTY) {
+                    empty++
+                } else {
+                    if (empty > 0) {
+                        sb.append(empty)
+                        empty = 0
+                    }
+                    sb.append(Piece.toFenChar(p))
+                }
+            }
+            if (empty > 0) sb.append(empty)
+            if (rank > 0) sb.append('/')
+        }
+        sb.append(' ')
+        sb.append(if (sideToMove == PieceColor.WHITE) 'w' else 'b')
+        sb.append(' ')
+        if (castlingRights == 0) {
+            sb.append('-')
+        } else {
+            if ((castlingRights and CASTLE_WK) != 0) sb.append('K')
+            if ((castlingRights and CASTLE_WQ) != 0) sb.append('Q')
+            if ((castlingRights and CASTLE_BK) != 0) sb.append('k')
+            if ((castlingRights and CASTLE_BQ) != 0) sb.append('q')
+        }
+        sb.append(' ')
+        sb.append(if (hasLegalEnPassantCapture()) Square.toAlgebraic(enPassantSquare) else "-")
+        return sb.toString()
+    }
+
+    fun repetitionCount(): Int = positionCounts[positionKey()] ?: 0
+
+    fun isThreefoldRepetition(): Boolean = repetitionCount() >= 3
 
     fun uciMoves(): List<String> = moveHistoryList.map { it.toUci() }
 

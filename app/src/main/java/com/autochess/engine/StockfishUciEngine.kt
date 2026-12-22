@@ -12,112 +12,210 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * UCI wrapper around the bundled native Stockfish 19 binary (libstockfish.so in nativeLibraryDir).
- * Uses `position startpos moves ...` when possible so Stockfish has full repetition history.
+ * UCI wrapper around the bundled native Stockfish binary (`libstockfish.so` in `nativeLibraryDir`).
+ *
+ * Concurrency & timeout safety guarantees:
+ * - stdout is drained by a dedicated daemon reader thread into a bounded-wait [LinkedBlockingQueue],
+ *   so a hung Stockfish subprocess NEVER blocks `readLine()` past its deadline.
+ * - All UCI commands share a single serialized owner (`mutex`), and any timeout, stop, or protocol
+ *   desync destroys the process immediately so stale `bestmove` output can never corrupt the next search.
+ * - [shutdown] destroys the subprocess non-blockingly (`destroyForcibly` + background stream close),
+ *   so calling it from Android's main thread (`Service.onDestroy`) never stalls UI teardown.
  */
-class StockfishUciEngine(private val context: Context) : ChessEngine {
+class StockfishUciEngine private constructor(
+    private val commandProvider: () -> List<String>?
+) : ChessEngine {
+
+    constructor(context: Context) : this({
+        val file = File(context.applicationContext.applicationInfo.nativeLibraryDir, "libstockfish.so")
+        if (file.exists() && file.canExecute()) listOf(file.absolutePath) else null
+    })
+
     companion object {
         private const val TAG = "StockfishUciEngine"
+        private const val EOF_SENTINEL = "\u0000__STOCKFISH_EOF__\u0000"
+        private const val HANDSHAKE_TIMEOUT_MS = 5_000L
+        private const val READY_TIMEOUT_MS = 3_000L
+        private const val STOP_DRAIN_TIMEOUT_MS = 800L
+
+        /** Internal factory for JVM tests with mock subprocesses. */
+        internal fun forCommand(command: List<String>): StockfishUciEngine =
+            StockfishUciEngine { command }
     }
 
-    override var name: String = "Stockfish 19"
+    private class ProcessSession(
+        val process: Process,
+        val writer: BufferedWriter,
+        val reader: BufferedReader,
+        val lineQueue: LinkedBlockingQueue<String>,
+        val readerThread: Thread
+    ) {
+        val writeLock = Any()
+        val closed = AtomicBoolean(false)
+
+        fun sendLine(cmd: String) {
+            synchronized(writeLock) {
+                if (closed.get()) throw IllegalStateException("UCI session closed")
+                writer.write(cmd)
+                writer.newLine()
+                writer.flush()
+            }
+        }
+
+        fun trySendLine(cmd: String) {
+            try {
+                sendLine(cmd)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun pollLine(deadlineMs: Long): String? {
+            val remaining = deadlineMs - System.currentTimeMillis()
+            if (remaining <= 0L) return null
+            val item = try {
+                lineQueue.poll(remaining, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            } ?: return null
+            return if (item === EOF_SENTINEL) null else item
+        }
+
+        /**
+         * Non-blocking termination safe to invoke from any thread (including Android's main thread).
+         * Destroys the subprocess first so any blocked reader immediately gets EOF, then closes
+         * pipes on a background daemon thread.
+         */
+        fun terminateAsync() {
+            if (!closed.compareAndSet(false, true)) return
+            try {
+                process.destroyForcibly()
+            } catch (_: Exception) {
+            }
+            readerThread.interrupt()
+            Thread({
+                try {
+                    writer.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    reader.close()
+                } catch (_: Exception) {
+                }
+            }, "StockfishClose").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    override var name: String = "Stockfish"
         private set
 
     private val mutex = Mutex()
-    private var process: Process? = null
-    private var writer: BufferedWriter? = null
-    private var reader: BufferedReader? = null
+    private val sessionRef = AtomicReference<ProcessSession?>(null)
+    private val stopRequested = AtomicBoolean(false)
     private var initialized = false
 
-    fun binaryFile(): File = File(context.applicationInfo.nativeLibraryDir, "libstockfish.so")
-
-    fun isAvailable(): Boolean {
-        val file = binaryFile()
-        return file.exists() && file.canExecute()
-    }
+    fun isAvailable(): Boolean = commandProvider() != null
 
     override suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (initialized && process?.isAlive == true) return@withLock true
-            shutdownInternal()
+            initializeLocked()
+        }
+    }
 
-            val bin = binaryFile()
-            if (!bin.exists()) {
-                Log.w(TAG, "Stockfish binary not found at ${bin.absolutePath}")
-                return@withLock false
+    private fun initializeLocked(): Boolean {
+        val existing = sessionRef.get()
+        if (initialized && existing != null && !existing.closed.get() && existing.process.isAlive) {
+            return true
+        }
+        teardownSession()
+
+        val cmd = commandProvider()
+        if (cmd.isNullOrEmpty()) {
+            Log.w(TAG, "Stockfish command unavailable")
+            return false
+        }
+
+        return try {
+            val pb = ProcessBuilder(cmd)
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val w = BufferedWriter(OutputStreamWriter(proc.outputStream))
+            val r = BufferedReader(InputStreamReader(proc.inputStream))
+            val queue = LinkedBlockingQueue<String>()
+            val readerThread = Thread({
+                try {
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        queue.offer(line)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    queue.offer(EOF_SENTINEL)
+                }
+            }, "StockfishReader").apply {
+                isDaemon = true
+                start()
             }
 
-            try {
-                val pb = ProcessBuilder(bin.absolutePath)
-                pb.redirectErrorStream(true)
-                val proc = pb.start()
-                val w = BufferedWriter(OutputStreamWriter(proc.outputStream))
-                val r = BufferedReader(InputStreamReader(proc.inputStream))
+            val session = ProcessSession(proc, w, r, queue, readerThread)
+            sessionRef.set(session)
 
-                process = proc
-                writer = w
-                reader = r
-
-                sendLine("uci")
-                var uciOk = false
-                val startMs = System.currentTimeMillis()
-                while (System.currentTimeMillis() - startMs < 5000) {
-                    val line = r.readLine() ?: break
-                    if (line.startsWith("id name ")) {
-                        name = line.removePrefix("id name ").trim()
-                    }
-                    if (line.trim() == "uciok") {
-                        uciOk = true
-                        break
-                    }
+            session.sendLine("uci")
+            var uciOk = false
+            val uciDeadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+            while (System.currentTimeMillis() < uciDeadline) {
+                val line = session.pollLine(uciDeadline) ?: break
+                if (line.startsWith("id name ")) {
+                    name = line.removePrefix("id name ").trim()
                 }
-                if (!uciOk) {
-                    Log.e(TAG, "Stockfish did not respond with uciok")
-                    shutdownInternal()
-                    return@withLock false
+                if (line.trim() == "uciok") {
+                    uciOk = true
+                    break
                 }
-
-                val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
-                sendLine("setoption name Threads value $threads")
-                sendLine("setoption name Hash value 32")
-                sendLine("isready")
-
-                var ready = false
-                val readyStart = System.currentTimeMillis()
-                while (System.currentTimeMillis() - readyStart < 5000) {
-                    val line = r.readLine() ?: break
-                    if (line.trim() == "readyok") {
-                        ready = true
-                        break
-                    }
-                }
-                if (!ready) {
-                    Log.e(TAG, "Stockfish did not respond with readyok")
-                    shutdownInternal()
-                    return@withLock false
-                }
-
-                initialized = true
-                Log.i(TAG, "Initialized $name with $threads threads")
-                true
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start Stockfish", e)
-                shutdownInternal()
-                false
             }
+            if (!uciOk) {
+                Log.e(TAG, "Stockfish timed out waiting for uciok")
+                teardownSession()
+                return false
+            }
+
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+            session.sendLine("setoption name Threads value $threads")
+            session.sendLine("setoption name Hash value 32")
+
+            if (!awaitReady(session, READY_TIMEOUT_MS)) {
+                Log.e(TAG, "Stockfish timed out waiting for readyok")
+                teardownSession()
+                return false
+            }
+
+            initialized = true
+            stopRequested.set(false)
+            Log.i(TAG, "Initialized $name with $threads threads")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start Stockfish", e)
+            teardownSession()
+            false
         }
     }
 
     override suspend fun findBestMove(game: ChessGame, moveTimeMs: Int): EngineResult? =
         withContext(Dispatchers.IO) {
-            if (!initialized || process?.isAlive != true) {
-                if (!initialize()) return@withContext null
-            }
-
             mutex.withLock {
-                val r = reader ?: return@withLock null
+                stopRequested.set(false)
+                if (!initializeLocked()) return@withLock null
+                val session = sessionRef.get() ?: return@withLock null
+
                 try {
                     val posCmd = if (game.initialFen == ChessGame.START_FEN) {
                         val moves = game.uciMoves()
@@ -127,24 +225,36 @@ class StockfishUciEngine(private val context: Context) : ChessEngine {
                         "position fen ${game.toFen()}"
                     }
 
-                    sendLine("isready")
-                    while (true) {
-                        val line = r.readLine() ?: return@withLock null
-                        if (line.trim() == "readyok") break
+                    // Drain any stale queued lines and verify sync before starting a new search
+                    session.lineQueue.clear()
+                    if (!awaitReady(session, READY_TIMEOUT_MS)) {
+                        Log.w(TAG, "Stockfish failed readyok before search; restarting session")
+                        teardownSession()
+                        return@withLock null
                     }
 
-                    sendLine(posCmd)
+                    if (stopRequested.get()) {
+                        return@withLock null
+                    }
+
+                    session.sendLine(posCmd)
                     val clampedTime = moveTimeMs.coerceIn(80, 10_000)
-                    sendLine("go movetime $clampedTime")
+                    session.sendLine("go movetime $clampedTime")
 
                     var bestUci: String? = null
                     var lastDepth = 0
                     var lastCp: Int? = null
                     var lastMate: Int? = null
+                    var gotBestMoveLine = false
 
-                    val deadline = System.currentTimeMillis() + clampedTime + 5000L
+                    val deadline = System.currentTimeMillis() + clampedTime + 3_500L
                     while (System.currentTimeMillis() < deadline) {
-                        val line = r.readLine() ?: break
+                        val waitUntil = if (stopRequested.get()) {
+                            minOf(deadline, System.currentTimeMillis() + STOP_DRAIN_TIMEOUT_MS)
+                        } else {
+                            deadline
+                        }
+                        val line = session.pollLine(waitUntil) ?: break
                         if (line.startsWith("info ")) {
                             parseInfo(line)?.let { (d, cp, mate) ->
                                 if (d > 0) lastDepth = d
@@ -158,12 +268,26 @@ class StockfishUciEngine(private val context: Context) : ChessEngine {
                                 }
                             }
                         } else if (line.startsWith("bestmove ")) {
+                            gotBestMoveLine = true
                             val tokens = line.trim().split(Regex("\\s+"))
                             if (tokens.size >= 2 && tokens[1] != "(none)") {
                                 bestUci = tokens[1]
                             }
                             break
                         }
+                    }
+
+                    if (!gotBestMoveLine) {
+                        // Timed out or stopped before bestmove arrived: kill process so no late
+                        // bestmove can poison the next search!
+                        Log.w(TAG, "Stockfish did not return bestmove before deadline; restarting process")
+                        teardownSession()
+                        return@withLock null
+                    }
+
+                    if (stopRequested.get()) {
+                        // We consumed bestmove cleanly after stop, so session remains synchronized.
+                        return@withLock null
                     }
 
                     val legal = bestUci?.let { game.findLegalMoveByUci(it) }
@@ -181,11 +305,21 @@ class StockfishUciEngine(private val context: Context) : ChessEngine {
                     )
                 } catch (e: Exception) {
                     Log.e(TAG, "Error during Stockfish search", e)
-                    shutdownInternal()
+                    teardownSession()
                     null
                 }
             }
         }
+
+    private fun awaitReady(session: ProcessSession, timeoutMs: Long): Boolean {
+        session.sendLine("isready")
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val line = session.pollLine(deadline) ?: return false
+            if (line.trim() == "readyok") return true
+        }
+        return false
+    }
 
     private fun parseInfo(line: String): Triple<Int, Int?, Int?>? {
         val tokens = line.split(Regex("\\s+"))
@@ -211,47 +345,18 @@ class StockfishUciEngine(private val context: Context) : ChessEngine {
     }
 
     override fun stopSearch() {
-        try {
-            writer?.apply {
-                write("stop\n")
-                flush()
-            }
-        } catch (_: Exception) {
-        }
+        stopRequested.set(true)
+        sessionRef.get()?.trySendLine("stop")
     }
 
     override fun shutdown() {
-        shutdownInternal()
+        stopRequested.set(true)
+        teardownSession()
     }
 
-    private fun sendLine(cmd: String) {
-        val w = writer ?: throw IllegalStateException("Stockfish writer closed")
-        w.write(cmd)
-        w.newLine()
-        w.flush()
-    }
-
-    private fun shutdownInternal() {
+    private fun teardownSession() {
         initialized = false
-        try {
-            writer?.write("quit\n")
-            writer?.flush()
-        } catch (_: Exception) {
-        }
-        try {
-            writer?.close()
-        } catch (_: Exception) {
-        }
-        try {
-            reader?.close()
-        } catch (_: Exception) {
-        }
-        try {
-            process?.destroy()
-        } catch (_: Exception) {
-        }
-        writer = null
-        reader = null
-        process = null
+        val session = sessionRef.getAndSet(null)
+        session?.terminateAsync()
     }
 }

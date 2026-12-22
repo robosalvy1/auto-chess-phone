@@ -48,10 +48,6 @@ class VisionAndTrackerTest {
         hlDarkRgb = PixelBuffer.rgb(120, 175, 215)
     )
 
-    /**
-     * Renders a realistic 540x1200 Chess.com-style phone screenshot with UI chrome, board,
-     * pieces (with dark outlines on White pieces!), move highlights, legal-move dots, and optional popup.
-     */
     private fun renderPhoneScreen(
         game: ChessGame,
         playerColor: PieceColor,
@@ -65,9 +61,8 @@ class VisionAndTrackerTest {
     ): PixelBuffer {
         val w = 540
         val h = 1200
-        val pixels = IntArray(w * h) { PixelBuffer.rgb(48, 46, 43) } // Chess.com dark charcoal bg
+        val pixels = IntArray(w * h) { PixelBuffer.rgb(48, 46, 43) }
 
-        // Draw top & bottom player bars
         fillRect(pixels, w, h, 0, boardTop - 60, w, 52, PixelBuffer.rgb(38, 36, 33))
         fillRect(pixels, w, h, 0, boardTop + boardSize + 8, w, 52, PixelBuffer.rgb(38, 36, 33))
 
@@ -86,7 +81,6 @@ class VisionAndTrackerTest {
                 }
                 fillRect(pixels, w, h, bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1], bg)
 
-                // Draw rank/file coordinate label in top-left of col 0 & bottom-right of row 7
                 if (c == 0) {
                     fillRect(pixels, w, h, bounds[0] + 3, bounds[1] + 3, 6, 9, if (isLight) theme.darkRgb else theme.lightRgb)
                 }
@@ -94,7 +88,6 @@ class VisionAndTrackerTest {
                     fillRect(pixels, w, h, bounds[2] - 9, bounds[3] - 11, 6, 8, if (isLight) theme.darkRgb else theme.lightRgb)
                 }
 
-                // Draw legal-move hint dot if requested on an empty square
                 val piece = game.board[sq]
                 if (piece == Piece.EMPTY && sq in legalDotSquares) {
                     val cx = (bounds[0] + bounds[2]) / 2
@@ -108,7 +101,6 @@ class VisionAndTrackerTest {
         }
 
         if (drawGameOverPopup) {
-            // Modal "You Won! / Rematch" dialog covering center of the board
             fillRect(pixels, w, h, 80, boardTop + 110, 380, 320, PixelBuffer.rgb(34, 34, 34))
             fillRect(pixels, w, h, 110, boardTop + 340, 320, 56, PixelBuffer.rgb(129, 182, 76))
         }
@@ -121,12 +113,10 @@ class VisionAndTrackerTest {
         val fill = if (isWhite) PixelBuffer.rgb(248, 248, 245) else PixelBuffer.rgb(42, 40, 38)
         val outline = if (isWhite) PixelBuffer.rgb(32, 32, 32) else PixelBuffer.rgb(18, 18, 18)
 
-        // Distinct recognizable shapes per PieceType so promotion template matching is also tested!
         val cx = x0 + sz / 2
         val baseY = y0 + (sz * 0.80f).toInt()
         val topY = y0 + (sz * 0.20f).toInt()
 
-        // Base pedestal (all pieces)
         fillOutlinedRect(pixels, w, h, x0 + (sz * 0.24f).toInt(), baseY - (sz * 0.12f).toInt(), (sz * 0.52f).toInt(), (sz * 0.14f).toInt(), fill, outline)
 
         when (Piece.typeOf(piece)) {
@@ -139,7 +129,6 @@ class VisionAndTrackerTest {
                 fillOutlinedRect(pixels, w, h, cx - (sz * 0.24f).toInt(), topY, (sz * 0.48f).toInt(), (sz * 0.15f).toInt(), fill, outline)
             }
             PieceType.KNIGHT -> {
-                // Asymmetric horse head leaning left
                 fillOutlinedRect(pixels, w, h, cx - (sz * 0.10f).toInt(), y0 + (sz * 0.34f).toInt(), (sz * 0.28f).toInt(), (sz * 0.36f).toInt(), fill, outline)
                 fillOutlinedRect(pixels, w, h, cx - (sz * 0.28f).toInt(), y0 + (sz * 0.22f).toInt(), (sz * 0.40f).toInt(), (sz * 0.20f).toInt(), fill, outline)
             }
@@ -149,14 +138,12 @@ class VisionAndTrackerTest {
             }
             PieceType.QUEEN -> {
                 fillOutlinedRect(pixels, w, h, cx - (sz * 0.20f).toInt(), y0 + (sz * 0.36f).toInt(), (sz * 0.40f).toInt(), (sz * 0.34f).toInt(), fill, outline)
-                // Wide crown spikes
                 drawOutlinedCircle(pixels, w, h, cx - (sz * 0.22f).toInt(), topY + 4, (sz * 0.08f).toInt(), fill, outline)
                 drawOutlinedCircle(pixels, w, h, cx, topY, (sz * 0.09f).toInt(), fill, outline)
                 drawOutlinedCircle(pixels, w, h, cx + (sz * 0.22f).toInt(), topY + 4, (sz * 0.08f).toInt(), fill, outline)
             }
             PieceType.KING -> {
                 fillOutlinedRect(pixels, w, h, cx - (sz * 0.22f).toInt(), y0 + (sz * 0.34f).toInt(), (sz * 0.44f).toInt(), (sz * 0.36f).toInt(), fill, outline)
-                // Cross on top
                 fillOutlinedRect(pixels, w, h, cx - 3, topY - 2, 7, (sz * 0.18f).toInt(), fill, outline)
                 fillOutlinedRect(pixels, w, h, cx - (sz * 0.11f).toInt(), topY + 2, (sz * 0.22f).toInt(), 6, fill, outline)
             }
@@ -214,7 +201,6 @@ class VisionAndTrackerTest {
             assertTrue("size off: ${located.rect.size}", abs(located.rect.size - 540) <= 3)
         }
 
-        // Inset board (e.g. padded board on tablet or Lichess)
         val insetFrame = renderPhoneScreen(start, PieceColor.BLACK, theme = chessComWood, boardLeft = 22, boardTop = 280, boardSize = 496)
         val locatedInset = BoardLocator.locateBoard(insetFrame)
         assertNotNull(locatedInset)
@@ -240,31 +226,21 @@ class VisionAndTrackerTest {
     }
 
     @Test
-    fun fullGameTrackingWithHighlightsCastlingAndPopupGuard() {
+    fun fullGameTrackingWaitsForReadyForEngineMoveAfter1e4e5AndHandlesCastlingAndPopup() {
         val tracker = GameStateTracker()
         val realBoard = ChessGame.startPosition()
 
-        // Frame 1: locate board
         val f0 = renderPhoneScreen(realBoard, PieceColor.WHITE)
-        val ev1 = tracker.onFrame(f0, 1000L)
-        assertTrue(ev1 is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(f0, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        val evStart = tracker.onFrame(f0, 1200L)
+        assertTrue("Expected GameStarted, got $evStart", evStart is TrackerEvent.GameStarted)
+        assertEquals(PieceColor.WHITE, (evStart as TrackerEvent.GameStarted).playerColor)
 
-        // Frame 2: stable starting position -> GameStarted as WHITE, our turn
-        val ev2 = tracker.onFrame(f0, 1200L)
-        assertTrue("Expected GameStarted, got $ev2", ev2 is TrackerEvent.GameStarted)
-        assertEquals(PieceColor.WHITE, (ev2 as TrackerEvent.GameStarted).playerColor)
-        assertTrue(ev2.isOurTurn)
-
-        // Frame 3: ReadyForEngineMove
-        val ev3 = tracker.onFrame(f0, 1400L)
-        assertTrue(ev3 is TrackerEvent.ReadyForEngineMove)
-
-        // Play White's moves & opponent Black's replies including highlights + kingside castling!
         val script = listOf(
             "e2e4", "e7e5",
             "g1f3", "b8c6",
             "f1c4", "g8f6",
-            "e1g1", "f8e7" // White castles kingside!
+            "e1g1", "f8e7"
         )
 
         var timeMs = 2000L
@@ -275,14 +251,25 @@ class VisionAndTrackerTest {
             val isOurMove = (idx % 2 == 0)
             val move = realBoard.findLegalMoveByUci(uci)!!
             if (isOurMove) {
-                tracker.notifyOurMoveDispatched(move, timeMs)
+                // Explicitly wait for ReadyForEngineMove before dispatching (catches 1. e4 e5 reset stall!)
+                val preFrame = renderPhoneScreen(
+                    realBoard,
+                    PieceColor.WHITE,
+                    highlightedSquares = if (lastFrom >= 0) setOf(lastFrom, lastTo) else emptySet()
+                )
+                val readyEv = tracker.onFrame(preFrame, timeMs)
+                assertTrue(
+                    "Expected ReadyForEngineMove before $uci (ply $idx), got $readyEv",
+                    readyEv is TrackerEvent.ReadyForEngineMove
+                )
+
+                tracker.notifyOurMoveDispatched(move, timeMs + 100)
                 realBoard.makeMove(move)
                 lastFrom = move.from
                 lastTo = move.to
                 val f = renderPhoneScreen(realBoard, PieceColor.WHITE, highlightedSquares = setOf(lastFrom, lastTo))
-                // First frame after dispatch sets prev, second confirms stability
-                tracker.onFrame(f, timeMs + 200)
-                val confirm = tracker.onFrame(f, timeMs + 400)
+                tracker.onFrame(f, timeMs + 300)
+                val confirm = tracker.onFrame(f, timeMs + 500)
                 assertTrue("Expected OurMoveConfirmed for $uci, got $confirm", confirm is TrackerEvent.OurMoveConfirmed)
                 assertEquals(uci, (confirm as TrackerEvent.OurMoveConfirmed).move.toUci())
             } else {
@@ -290,7 +277,6 @@ class VisionAndTrackerTest {
                 lastFrom = move.from
                 lastTo = move.to
                 val f = renderPhoneScreen(realBoard, PieceColor.WHITE, highlightedSquares = setOf(lastFrom, lastTo))
-                // Need stable frames + debouncing
                 var detected: TrackerEvent? = null
                 for (step in 1..4) {
                     val ev = tracker.onFrame(f, timeMs + step * 180L)
@@ -305,10 +291,8 @@ class VisionAndTrackerTest {
             timeMs += 1000L
         }
 
-        // Verify internal FEN matches realBoard FEN 100%!
         assertEquals(realBoard.toFen(), tracker.game.toFen())
 
-        // Now simulate Game Over popup appearing over the middle of the board!
         val popupFrame = renderPhoneScreen(realBoard, PieceColor.WHITE, drawGameOverPopup = true)
         var sawObstructed = false
         for (i in 1..8) {
@@ -325,7 +309,6 @@ class VisionAndTrackerTest {
     fun playingAsBlackWhenWhiteAlreadyOpenedFirstMove() {
         val tracker = GameStateTracker()
         val realBoard = ChessGame.startPosition()
-        // White already played 1. e4 BEFORE user tapped "Yes, Auto-Play"!
         realBoard.makeMoveUci("e2e4")
 
         val frame = renderPhoneScreen(
@@ -340,5 +323,78 @@ class VisionAndTrackerTest {
         assertEquals(PieceColor.BLACK, gs.playerColor)
         assertTrue("Must immediately be Black's (our) turn!", gs.isOurTurn)
         assertEquals(listOf("e2e4"), gs.initialMoves.map { it.toUci() })
+    }
+
+    @Test
+    fun confirmationReconcilesAlternativeLegalMoveInsteadOfStalling() {
+        val tracker = GameStateTracker()
+        val start = ChessGame.startPosition()
+        val f0 = renderPhoneScreen(start, PieceColor.WHITE)
+        assertTrue(tracker.onFrame(f0, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(f0, 1200L) is TrackerEvent.GameStarted)
+
+        // Dispatch e2e4, but screen shows d2d4 actually happened (e.g. user played manually)
+        val dispatched = start.findLegalMoveByUci("e2e4")!!
+        tracker.notifyOurMoveDispatched(dispatched, 1500L)
+
+        val actualBoard = ChessGame.startPosition().apply { makeMoveUci("d2d4") }
+        val fActual = renderPhoneScreen(actualBoard, PieceColor.WHITE)
+        tracker.onFrame(fActual, 1700L)
+        val ev = tracker.onFrame(fActual, 1900L)
+        assertTrue("Should reconcile actual legal move d2d4 instead of stalling, got $ev", ev is TrackerEvent.OurMoveConfirmed)
+        assertEquals("d2d4", (ev as TrackerEvent.OurMoveConfirmed).move.toUci())
+        assertEquals(actualBoard.toFen(), tracker.game.toFen())
+    }
+
+    @Test
+    fun confirmationVerifiesObservedPromotionPieceType() {
+        val tracker = GameStateTracker()
+        val game = ChessGame.startPosition()
+        val fStart = renderPhoneScreen(game, PieceColor.WHITE)
+        assertTrue(tracker.onFrame(fStart, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(fStart, 1200L) is TrackerEvent.GameStarted)
+
+        // Advance a short legal sequence that reaches a White pawn promotion on g8:
+        // 1. f4 g5 2. fxg5 h6 3. gxh6 Bg7 4. hxg7 Nf6 (empties g8) 5. g8=Q/N
+        val prep = listOf("f2f4", "g7g5", "f4g5", "h7h6", "g5h6", "f8g7", "h6g7", "g8f6")
+        var t = 2000L
+        for ((i, uci) in prep.withIndex()) {
+            val m = game.findLegalMoveByUci(uci)!!
+            if (i % 2 == 0) {
+                tracker.notifyOurMoveDispatched(m, t)
+                game.makeMove(m)
+                val f = renderPhoneScreen(game, PieceColor.WHITE)
+                tracker.onFrame(f, t + 200)
+                assertTrue(tracker.onFrame(f, t + 400) is TrackerEvent.OurMoveConfirmed)
+            } else {
+                game.makeMove(m)
+                val f = renderPhoneScreen(game, PieceColor.WHITE)
+                var gotOpp = false
+                for (step in 1..4) {
+                    if (tracker.onFrame(f, t + step * 180L) is TrackerEvent.OpponentMoved) {
+                        gotOpp = true
+                        break
+                    }
+                }
+                assertTrue("Expected opponent move $uci", gotOpp)
+            }
+            t += 1000L
+        }
+
+        // Now dispatch knight underpromotion g7g8n, but simulate Chess.com auto-queening to g7g8q!
+        val requestedKnight = game.findLegalMoveByUci("g7g8n")!!
+        tracker.notifyOurMoveDispatched(requestedKnight, t)
+
+        val autoQueened = game.copy().apply { makeMoveUci("g7g8q") }
+        val fAutoQueen = renderPhoneScreen(autoQueened, PieceColor.WHITE)
+        tracker.onFrame(fAutoQueen, t + 200)
+        val confirm = tracker.onFrame(fAutoQueen, t + 400)
+        assertTrue("Expected OurMoveConfirmed, got $confirm", confirm is TrackerEvent.OurMoveConfirmed)
+        assertEquals(
+            "Must record actual observed Queen (g7g8q), not requested Knight!",
+            "g7g8q",
+            (confirm as TrackerEvent.OurMoveConfirmed).move.toUci()
+        )
+        assertEquals(Piece.WQ, tracker.game.board[Square.fromAlgebraic("g8")])
     }
 }

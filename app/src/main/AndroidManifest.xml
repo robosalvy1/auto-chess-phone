@@ -6,6 +6,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Android 11+ package visibility so "Open Chess.com" and watched chess apps resolve cleanly -->
+    <queries>
+        <package android:name="com.chess" />
+        <package android:name="org.lichess.mobileapp" />
+        <package android:name="org.lichess.mobileV2" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@drawable/ic_launcher_knight"

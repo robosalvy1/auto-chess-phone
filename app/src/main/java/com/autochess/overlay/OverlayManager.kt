@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.hardware.input.InputManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -372,6 +374,16 @@ class OverlayManager(private val context: Context) {
                 }
             }
 
+            // Android 12+ (API 31+) blocks touches passing through TYPE_APPLICATION_OVERLAY windows
+            // whose window alpha exceeds InputManager.maximumObscuringOpacityForTouch (typically 0.8f).
+            val safePassThroughAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val im = appContext.getSystemService(Context.INPUT_SERVICE) as? InputManager
+                val maxOpacity = im?.maximumObscuringOpacityForTouch ?: 0.8f
+                (maxOpacity - 0.05f).coerceIn(0.10f, 0.75f)
+            } else {
+                0.75f
+            }
+
             val params = WindowManager.LayoutParams(
                 rect.size,
                 rect.size,
@@ -385,6 +397,7 @@ class OverlayManager(private val context: Context) {
                 gravity = Gravity.TOP or Gravity.START
                 x = rect.left
                 y = rect.top
+                alpha = safePassThroughAlpha
             }
 
             try {
@@ -395,6 +408,10 @@ class OverlayManager(private val context: Context) {
                 Log.w(TAG, "Failed to flash board lock", e)
             }
         }
+    }
+
+    fun dismissBoardHighlight() {
+        mainHandler.post { dismissBoardHighlightInternal() }
     }
 
     private fun dismissBoardHighlightInternal() {
