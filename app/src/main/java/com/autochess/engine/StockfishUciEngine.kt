@@ -16,6 +16,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * UCI wrapper around the bundled native Stockfish binary (`libstockfish.so` in `nativeLibraryDir`).
@@ -23,10 +24,12 @@ import java.util.concurrent.atomic.AtomicLong
  * Concurrency & timeout safety guarantees:
  * - A single [stateLock] owns process publication and [isShutdown], so [shutdown] racing with
  *   [initialize] can never orphan a newly spawned process.
- * - stdout is drained by a dedicated daemon reader thread into a bounded-wait [LinkedBlockingQueue];
- *   [stopSearch] offers [STOP_WAKE_SENTINEL] to wake any blocked poll immediately and dispatches
- *   `"stop"` off the caller thread.
- * - [shutdown] never performs blocking pipe I/O or waits on the caller thread (safe from `onDestroy`).
+ * - Every search gets a monotonic [searchGeneration]; [stopSearch] captures the current generation
+ *   atomically and advances [cancelledUpToGen] without acquiring ANY lock on the caller thread
+ *   (no `stateLock`, `writeLock`, or queue lock on Android's main thread).
+ * - Queue wake tokens and off-thread `stop` pipe writes are both tagged with `targetGen`, so a
+ *   delayed cancellation for search A can never wake or interrupt search B.
+ * - [shutdown] destroys the subprocess and closes pipes strictly off the caller thread.
  */
 class StockfishUciEngine private constructor(
     private val commandProvider: () -> List<String>?
@@ -59,9 +62,7 @@ class StockfishUciEngine private constructor(
     ) {
         val writeLock = Any()
         val closed = AtomicBoolean(false)
-        val activeSearchId = AtomicLong(0L)
-        val goSentSearchId = AtomicLong(0L)
-        val cancelledSearchId = AtomicLong(0L)
+        val goSentGen = AtomicLong(0L)
 
         fun sendLine(cmd: String) {
             synchronized(writeLock) {
@@ -73,57 +74,49 @@ class StockfishUciEngine private constructor(
         }
 
         /**
-         * Checks [cancelledSearchId] under [writeLock] before writing `go`, and marks [goSentSearchId]
-         * atomically under the same lock so an off-thread `stop` is written if and only if `go` was sent.
+         * Checks [cancelledUpToGen] under [writeLock] before writing `go`, and marks [goSentGen]
+         * under the same lock so an off-thread `stop` is written if and only if `go` was sent.
          */
-        fun sendGoIfNotCancelled(searchId: Long, goCmd: String): Boolean {
+        fun sendGoIfNotCancelled(gen: Long, goCmd: String, cancelledUpToGen: AtomicLong): Boolean {
             synchronized(writeLock) {
-                if (closed.get() || cancelledSearchId.get() >= searchId) {
+                if (closed.get() || cancelledUpToGen.get() >= gen) {
                     return false
                 }
                 writer.write(goCmd)
                 writer.newLine()
                 writer.flush()
-                goSentSearchId.set(searchId)
+                goSentGen.set(gen)
                 return true
             }
         }
 
-        fun clearActiveSearch(searchId: Long) {
-            activeSearchId.compareAndSet(searchId, 0L)
-            goSentSearchId.compareAndSet(searchId, 0L)
+        fun clearGoSent(gen: Long) {
+            goSentGen.compareAndSet(gen, 0L)
         }
 
         /**
-         * Strictly lock-free on the caller thread (safe from Android's main thread during pause/resize):
-         * atomically advances [cancelledSearchId], tags the queue wake token with [targetSearchId],
-         * and writes `stop` off-thread only if `go` was actually sent for [targetSearchId].
+         * Performs both queue wake notification and `stop` pipe write on a background daemon thread
+         * so [stopSearch] acquires ZERO locks on the caller (main) thread.
          */
-        fun sendStopForActiveSearchAsync() {
-            val targetSearchId = activeSearchId.get()
-            if (targetSearchId == 0L) return
-            cancelledSearchId.updateAndGet { maxOf(it, targetSearchId) }
-            lineQueue.offer("$STOP_WAKE_PREFIX$targetSearchId")
+        fun dispatchStopOnBackgroundThread(targetGen: Long) {
             Thread({
+                if (closed.get()) return@Thread
+                lineQueue.offer("$STOP_WAKE_PREFIX$targetGen")
                 try {
                     synchronized(writeLock) {
-                        if (!closed.get() && goSentSearchId.get() == targetSearchId) {
+                        if (!closed.get() && goSentGen.get() == targetGen) {
                             writer.write("stop\n")
                             writer.flush()
                         }
                     }
                 } catch (_: Exception) {
                 }
-            }, "StockfishStop-$targetSearchId").apply {
+            }, "StockfishStop-$targetGen").apply {
                 isDaemon = true
                 start()
             }
         }
 
-        /**
-         * Returns the next line, [STOP_WAKE_SENTINEL] if woken by stop/shutdown,
-         * or `null` on EOF or deadline expiry.
-         */
         fun pollLineOrWake(deadlineMs: Long): String? {
             val remaining = deadlineMs - System.nanoTime() / 1_000_000L
             if (remaining <= 0L) return null
@@ -136,13 +129,10 @@ class StockfishUciEngine private constructor(
             return if (item === EOF_SENTINEL) null else item
         }
 
-        /**
-         * Fully off-thread process termination and pipe closure (never blocks caller/main thread).
-         */
         fun terminateAsync() {
             if (!closed.compareAndSet(false, true)) return
-            lineQueue.offer(EOF_SENTINEL)
             Thread({
+                lineQueue.offer(EOF_SENTINEL)
                 try {
                     process.destroyForcibly()
                 } catch (_: Exception) {
@@ -168,15 +158,15 @@ class StockfishUciEngine private constructor(
 
     private val searchMutex = Mutex()
     private val stateLock = Any()
-    private val searchIdGen = AtomicLong(0L)
-    private var currentSession: ProcessSession? = null
+    private val activeSessionRef = AtomicReference<ProcessSession?>(null)
+    private val searchGeneration = AtomicLong(0L)
+    private val cancelledUpToGen = AtomicLong(0L)
     private var lastSpawnedProcess: Process? = null
     private var initialized = false
     @Volatile
     private var isShutdown = false
-    private val stopRequested = AtomicBoolean(false)
 
-    /** Visible to unit tests to inspect the actual OS Process handle even after shutdown clears `currentSession`. */
+    /** Visible to unit tests to inspect the actual OS Process handle even after shutdown clears the session. */
     internal fun lastProcessForTest(): Process? = synchronized(stateLock) { lastSpawnedProcess }
 
     fun isAvailable(): Boolean = commandProvider() != null
@@ -192,7 +182,7 @@ class StockfishUciEngine private constructor(
     private fun initializeLocked(): Boolean {
         synchronized(stateLock) {
             if (isShutdown) return false
-            val existing = currentSession
+            val existing = activeSessionRef.get()
             if (initialized && existing != null && !existing.closed.get() && existing.process.isAlive) {
                 return true
             }
@@ -231,15 +221,13 @@ class StockfishUciEngine private constructor(
             val session = ProcessSession(proc, w, r, queue, readerThread)
             localSession = session
 
-            // Publish under stateLock; if shutdown raced while ProcessBuilder.start() ran,
-            // kill the process immediately instead of publishing an orphan.
             synchronized(stateLock) {
                 lastSpawnedProcess = proc
                 if (isShutdown) {
                     session.terminateAsync()
                     return false
                 }
-                currentSession = session
+                activeSessionRef.set(session)
             }
 
             session.sendLine("uci")
@@ -266,14 +254,14 @@ class StockfishUciEngine private constructor(
             session.sendLine("setoption name Threads value $threads")
             session.sendLine("setoption name Hash value 32")
 
-            if (!awaitReady(session, READY_TIMEOUT_MS) || isShutdown) {
+            if (!awaitReady(session, READY_TIMEOUT_MS, activeGen = null) || isShutdown) {
                 Log.e(TAG, "Stockfish timed out waiting for readyok")
                 teardownIfCurrent(session)
                 return false
             }
 
             synchronized(stateLock) {
-                if (isShutdown || currentSession !== session) {
+                if (isShutdown || activeSessionRef.get() !== session) {
                     session.terminateAsync()
                     return false
                 }
@@ -292,11 +280,12 @@ class StockfishUciEngine private constructor(
         withContext(Dispatchers.IO) {
             searchMutex.withLock {
                 if (isShutdown) return@withLock null
-                stopRequested.set(false)
                 if (!initializeLocked()) return@withLock null
-                val session = synchronized(stateLock) {
-                    if (isShutdown) null else currentSession
-                } ?: return@withLock null
+                val session = activeSessionRef.get() ?: return@withLock null
+                if (isShutdown || session.closed.get()) return@withLock null
+
+                // Allocate a fresh generation strictly greater than any previous stop target.
+                val myGen = searchGeneration.incrementAndGet()
 
                 try {
                     val posCmd = if (game.initialFen == ChessGame.START_FEN) {
@@ -308,16 +297,17 @@ class StockfishUciEngine private constructor(
                     }
 
                     session.lineQueue.clear()
-                    if (!awaitReady(session, READY_TIMEOUT_MS)) {
-                        Log.w(TAG, "Stockfish failed readyok before search; restarting session")
-                        teardownIfCurrent(session)
+                    if (!awaitReady(session, READY_TIMEOUT_MS, activeGen = myGen)) {
+                        if (cancelledUpToGen.get() < myGen && !isShutdown) {
+                            Log.w(TAG, "Stockfish failed readyok before search; restarting session")
+                            teardownIfCurrent(session)
+                        }
                         return@withLock null
                     }
 
-                    val mySearchId = searchIdGen.incrementAndGet()
-                    // Publish activeSearchId BEFORE checking stopRequested so any concurrent stopSearch()
-                    // racing before `go` marks cancelledSearchId == mySearchId and prevents launching `go`.
-                    session.activeSearchId.set(mySearchId)
+                    if (isShutdown || cancelledUpToGen.get() >= myGen) {
+                        return@withLock null
+                    }
 
                     var bestUci: String? = null
                     var lastDepth = 0
@@ -326,13 +316,9 @@ class StockfishUciEngine private constructor(
                     var gotBestMoveLine = false
 
                     try {
-                        if (stopRequested.get() || isShutdown || session.cancelledSearchId.get() >= mySearchId) {
-                            return@withLock null
-                        }
-
                         session.sendLine(posCmd)
                         val clampedTime = moveTimeMs.coerceIn(80, 10_000)
-                        if (!session.sendGoIfNotCancelled(mySearchId, "go movetime $clampedTime")) {
+                        if (!session.sendGoIfNotCancelled(myGen, "go movetime $clampedTime", cancelledUpToGen)) {
                             return@withLock null
                         }
 
@@ -340,7 +326,7 @@ class StockfishUciEngine private constructor(
                         var stopDrainDeadline: Long? = null
 
                         while (!isShutdown) {
-                            if (session.cancelledSearchId.get() >= mySearchId && stopDrainDeadline == null) {
+                            if (cancelledUpToGen.get() >= myGen && stopDrainDeadline == null) {
                                 stopDrainDeadline = minOf(hardDeadline, monotonicMs() + STOP_DRAIN_TIMEOUT_MS)
                             }
                             val activeDeadline = stopDrainDeadline ?: hardDeadline
@@ -348,8 +334,8 @@ class StockfishUciEngine private constructor(
 
                             val line = session.pollLineOrWake(activeDeadline) ?: break
                             if (line.startsWith(STOP_WAKE_PREFIX)) {
-                                val wakeId = line.removePrefix(STOP_WAKE_PREFIX).toLongOrNull()
-                                if (wakeId == mySearchId && stopDrainDeadline == null) {
+                                val wakeGen = line.removePrefix(STOP_WAKE_PREFIX).toLongOrNull()
+                                if (wakeGen == myGen && stopDrainDeadline == null) {
                                     stopDrainDeadline = minOf(hardDeadline, monotonicMs() + STOP_DRAIN_TIMEOUT_MS)
                                 }
                                 continue
@@ -376,19 +362,17 @@ class StockfishUciEngine private constructor(
                             }
                         }
                     } finally {
-                        session.clearActiveSearch(mySearchId)
+                        session.clearGoSent(myGen)
                     }
 
                     if (!gotBestMoveLine || isShutdown) {
-                        // Timed out, stopped without prompt bestmove, or shut down: destroy process
-                        // cleanly off-thread so no late bestmove can poison a future search.
                         Log.w(TAG, "Stockfish search ended without bestmove; restarting process")
                         teardownIfCurrent(session)
                         return@withLock null
                     }
 
-                    if (stopRequested.get()) {
-                        // bestmove was consumed cleanly after stop; session remains synchronized.
+                    if (cancelledUpToGen.get() >= myGen) {
+                        // bestmove consumed cleanly after stop; session remains synchronized.
                         return@withLock null
                     }
 
@@ -413,13 +397,15 @@ class StockfishUciEngine private constructor(
             }
         }
 
-    private fun awaitReady(session: ProcessSession, timeoutMs: Long): Boolean {
+    private fun awaitReady(session: ProcessSession, timeoutMs: Long, activeGen: Long?): Boolean {
         session.sendLine("isready")
         val deadline = monotonicMs() + timeoutMs
         while (!isShutdown && monotonicMs() < deadline) {
+            if (activeGen != null && cancelledUpToGen.get() >= activeGen) return false
             val line = session.pollLineOrWake(deadline) ?: return false
             if (line.startsWith(STOP_WAKE_PREFIX)) {
-                if (stopRequested.get() || isShutdown) return false
+                val wakeGen = line.removePrefix(STOP_WAKE_PREFIX).toLongOrNull()
+                if (activeGen != null && wakeGen == activeGen) return false
                 continue
             }
             if (line.trim() == "readyok") return true
@@ -450,21 +436,30 @@ class StockfishUciEngine private constructor(
         return if (depth > 0 || cp != null || mate != null) Triple(depth, cp, mate) else null
     }
 
+    /**
+     * Strictly lock-free on the caller thread: captures the active generation atomically,
+     * advances [cancelledUpToGen] to that generation, and dispatches wake + `stop` off-thread.
+     * Safe to invoke from Android's main thread during pause/resize callbacks.
+     */
     override fun stopSearch() {
-        stopRequested.set(true)
-        val session = synchronized(stateLock) { currentSession }
-        session?.sendStopForActiveSearchAsync()
+        val targetGen = searchGeneration.get()
+        if (targetGen <= 0L) return
+        cancelledUpToGen.updateAndGet { maxOf(it, targetGen) }
+        val session = activeSessionRef.get() ?: return
+        session.dispatchStopOnBackgroundThread(targetGen)
     }
 
     override fun shutdown() {
-        stopRequested.set(true)
+        val targetGen = searchGeneration.get()
+        if (targetGen > 0L) {
+            cancelledUpToGen.updateAndGet { maxOf(it, targetGen) }
+        }
         teardownSession(markShutdown = true)
     }
 
     private fun teardownIfCurrent(session: ProcessSession) {
         synchronized(stateLock) {
-            if (currentSession === session) {
-                currentSession = null
+            if (activeSessionRef.compareAndSet(session, null)) {
                 initialized = false
             }
         }
@@ -475,9 +470,7 @@ class StockfishUciEngine private constructor(
         val session = synchronized(stateLock) {
             if (markShutdown) isShutdown = true
             initialized = false
-            val s = currentSession
-            currentSession = null
-            s
+            activeSessionRef.getAndSet(null)
         }
         session?.terminateAsync()
     }
