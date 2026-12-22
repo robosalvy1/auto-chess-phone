@@ -7,12 +7,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 
 /**
  * Tiny cross-platform mock UCI process: responds to `uci` and `isready`,
@@ -75,7 +77,9 @@ class StockfishUciEngineTest {
     fun stopSearchAndShutdownWakeInFlightSearchImmediatelyAndKillSubprocess() = runBlocking {
         val engine = StockfishUciEngine.forCommand(mockCommand())
         assertTrue("Mock UCI engine should complete handshake", engine.initialize())
-        assertTrue("Subprocess must be alive after initialize", engine.isProcessAliveForTest())
+        val proc = engine.lastProcessForTest()
+        assertNotNull("Must capture real Process handle", proc)
+        assertTrue("Subprocess must be alive after initialize", proc!!.isAlive)
 
         // Start a long search (10s) on a hung engine
         val searchDeferred = async(Dispatchers.Default) {
@@ -99,8 +103,9 @@ class StockfishUciEngineTest {
         assertTrue("shutdown() during active search must be non-blocking (took ${shutElapsed}ms)", shutElapsed < 500L)
         assertTrue("In-flight search must wake promptly instead of waiting 10s (took ${wakeElapsed}ms)", wakeElapsed < 2_500L)
 
-        // Give async destroyForcibly daemon a moment to reap the child process
-        delay(250)
-        assertFalse("Subprocess must not survive shutdown", engine.isProcessAliveForTest())
+        // Verify the ACTUAL OS Process exited (not just a cleared reference!)
+        val exited = proc.waitFor(2, TimeUnit.SECONDS)
+        assertTrue("Actual OS subprocess must exit promptly after shutdown", exited)
+        assertFalse("Actual OS subprocess must not survive shutdown", proc.isAlive)
     }
 }

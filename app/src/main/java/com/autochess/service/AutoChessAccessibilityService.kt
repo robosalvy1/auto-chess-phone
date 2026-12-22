@@ -216,10 +216,14 @@ class AutoChessAccessibilityService : AccessibilityService() {
                         }
                     }
 
-                    if (winPkg != null && prefs.isWatchedChessPackage(winPkg) && (w.isActive || w.isFocused)) {
-                        chessWindowActive = true
-                    } else if ((w.isFocused || w.isActive) && winPkg != null && winPkg != packageName) {
-                        return false
+                    if (w.isFocused || w.isActive) {
+                        // Unknown active/focused application window (null root or exception) -> fail closed!
+                        if (winPkg == null) return false
+                        if (prefs.isWatchedChessPackage(winPkg)) {
+                            chessWindowActive = true
+                        } else if (winPkg != packageName) {
+                            return false
+                        }
                     }
                 }
             }

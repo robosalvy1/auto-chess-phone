@@ -433,7 +433,8 @@ class VisionAndTrackerTest {
         tracker.onFrame(f3, 3200L)
         assertTrue(tracker.onFrame(f3, 3400L) is TrackerEvent.OurMoveConfirmed)
 
-        // Now simulate device rotation / resize shifting the board!
+        // Now simulate back-to-back invalidations (e.g. onConfigurationChanged followed by onCapturedContentResize)
+        tracker.invalidateBoardGeometryForRelocation()
         tracker.invalidateBoardGeometryForRelocation()
         assertEquals(GameStateTracker.Phase.SEARCHING_BOARD, tracker.phase)
 
@@ -487,5 +488,74 @@ class VisionAndTrackerTest {
             t += 200L
         }
         assertNotNull("Hard confirmation deadline must expire even under unstable frames", expired)
+    }
+
+    @Test
+    fun unchangedBoardWithPiecesOnPromotionFileDoesNotTriggerPicker() {
+        val tracker = GameStateTracker()
+        val game = ChessGame.startPosition()
+        val fStart = renderPhoneScreen(game, PieceColor.WHITE)
+        assertTrue(tracker.onFrame(fStart, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(fStart, 1200L) is TrackerEvent.GameStarted)
+
+        // Reach a position with White pawn on g7 and a piece on g5 (two occupied squares on g-file)
+        // 1. f4 g5 2. fxg5 h6 3. gxh6 Bg7 4. hxg7 Nf6 5. Nf3 Ng4 -> still g7 occupied + g4/g5?
+        // Simpler: 1. f4 g5 2. fxg5 h6 3. gxh6 Bg7 4. hxg7 Nf6 -> White pawn on g7, wait: put Black piece on g5 via 1. f4 g5 2. fxg5 Nh6 3. gxh6 Bg7 4. hxg7 e6 5. e4 Qg5 (g5 occupied by Queen, g7 by Pawn!)
+        val prep = listOf("f2f4", "g7g5", "f4g5", "g8h6", "g5h6", "f8g7", "h6g7", "e7e6", "e2e4", "d8g5")
+        var t = 2000L
+        for ((i, uci) in prep.withIndex()) {
+            val m = game.findLegalMoveByUci(uci)!!
+            if (i % 2 == 0) {
+                tracker.notifyOurMoveDispatched(m, t)
+                game.makeMove(m)
+                val f = renderPhoneScreen(game, PieceColor.WHITE)
+                tracker.onFrame(f, t + 200)
+                assertTrue(tracker.onFrame(f, t + 400) is TrackerEvent.OurMoveConfirmed)
+            } else {
+                game.makeMove(m)
+                val f = renderPhoneScreen(game, PieceColor.WHITE)
+                var gotOpp = false
+                for (step in 1..4) {
+                    if (tracker.onFrame(f, t + step * 180L) is TrackerEvent.OpponentMoved) {
+                        gotOpp = true
+                        break
+                    }
+                }
+                assertTrue("Expected opponent move $uci", gotOpp)
+            }
+            t += 1000L
+        }
+
+        // Unchanged board (g7 has White pawn, g5 has Black Queen — 2 occupied squares on g-file, NO picker open!)
+        val unchangedFrame = renderPhoneScreen(game, PieceColor.WHITE)
+        val promoMove = game.findLegalMoveByUci("g7g8q")!!
+        assertFalse(
+            "Unchanged board with pieces on g7 and g5 must NOT be mistaken for a promotion picker",
+            tracker.isPromotionPickerLikelyVisible(unchangedFrame, promoMove)
+        )
+    }
+
+    @Test
+    fun hardDeadlineExpiryStillRecoversMovePlusQuickReply() {
+        val tracker = GameStateTracker()
+        val game = ChessGame.startPosition()
+        val fStart = renderPhoneScreen(game, PieceColor.WHITE)
+        assertTrue(tracker.onFrame(fStart, 1000L) is TrackerEvent.BoardFoundWaitingForGame)
+        assertTrue(tracker.onFrame(fStart, 1200L) is TrackerEvent.GameStarted)
+
+        val e4 = game.findLegalMoveByUci("e2e4")!!
+        tracker.notifyOurMoveDispatched(e4, 2000L)
+
+        // Both our move (e2e4) AND Black's instant reply (e7e5) landed by the time the post-deadline frame arrives
+        val afterBoth = game.copy().apply {
+            makeMoveUci("e2e4")
+            makeMoveUci("e7e5")
+        }
+        val postDeadlineFrame = renderPhoneScreen(afterBoth, PieceColor.WHITE)
+        val ev = tracker.onFrame(postDeadlineFrame, 2000L + GameStateTracker.OUR_MOVE_HARD_TIMEOUT_MS + 100L)
+        assertTrue("Post-deadline expiry must recover our move + quick reply, got $ev", ev is TrackerEvent.OpponentMoved)
+        assertEquals("e7e5", (ev as TrackerEvent.OpponentMoved).move.toUci())
+        assertEquals(afterBoth.toFen(), tracker.game.toFen())
+        assertEquals(GameStateTracker.Phase.OUR_TURN, tracker.phase)
     }
 }

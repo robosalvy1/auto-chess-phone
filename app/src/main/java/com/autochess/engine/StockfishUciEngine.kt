@@ -15,6 +15,7 @@ import java.io.OutputStreamWriter
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * UCI wrapper around the bundled native Stockfish binary (`libstockfish.so` in `nativeLibraryDir`).
@@ -58,6 +59,8 @@ class StockfishUciEngine private constructor(
     ) {
         val writeLock = Any()
         val closed = AtomicBoolean(false)
+        @Volatile
+        var activeSearchId: Long = 0L
 
         fun sendLine(cmd: String) {
             synchronized(writeLock) {
@@ -68,19 +71,43 @@ class StockfishUciEngine private constructor(
             }
         }
 
-        fun sendStopAsync() {
+        fun sendGoForSearch(searchId: Long, goCmd: String) {
+            synchronized(writeLock) {
+                if (closed.get()) throw IllegalStateException("UCI session closed")
+                activeSearchId = searchId
+                writer.write(goCmd)
+                writer.newLine()
+                writer.flush()
+            }
+        }
+
+        fun clearActiveSearch(searchId: Long) {
+            synchronized(writeLock) {
+                if (activeSearchId == searchId) {
+                    activeSearchId = 0L
+                }
+            }
+        }
+
+        /**
+         * Scopes the asynchronous `stop` write to the currently active [targetSearchId] so a delayed
+         * stop thread from a finished search can NEVER interrupt the next search on the same process.
+         */
+        fun sendStopForActiveSearchAsync() {
+            val targetSearchId = synchronized(writeLock) { activeSearchId }
+            if (targetSearchId == 0L) return
             lineQueue.offer(STOP_WAKE_SENTINEL)
             Thread({
                 try {
                     synchronized(writeLock) {
-                        if (!closed.get()) {
+                        if (!closed.get() && activeSearchId == targetSearchId) {
                             writer.write("stop\n")
                             writer.flush()
                         }
                     }
                 } catch (_: Exception) {
                 }
-            }, "StockfishStop").apply {
+            }, "StockfishStop-$targetSearchId").apply {
                 isDaemon = true
                 start()
             }
@@ -134,16 +161,16 @@ class StockfishUciEngine private constructor(
 
     private val searchMutex = Mutex()
     private val stateLock = Any()
+    private val searchIdGen = AtomicLong(0L)
     private var currentSession: ProcessSession? = null
+    private var lastSpawnedProcess: Process? = null
     private var initialized = false
     @Volatile
     private var isShutdown = false
     private val stopRequested = AtomicBoolean(false)
 
-    /** Visible to unit tests to verify the underlying subprocess actually exited on shutdown. */
-    internal fun isProcessAliveForTest(): Boolean = synchronized(stateLock) {
-        currentSession?.process?.isAlive == true
-    }
+    /** Visible to unit tests to inspect the actual OS Process handle even after shutdown clears `currentSession`. */
+    internal fun lastProcessForTest(): Process? = synchronized(stateLock) { lastSpawnedProcess }
 
     fun isAvailable(): Boolean = commandProvider() != null
 
@@ -200,6 +227,7 @@ class StockfishUciEngine private constructor(
             // Publish under stateLock; if shutdown raced while ProcessBuilder.start() ran,
             // kill the process immediately instead of publishing an orphan.
             synchronized(stateLock) {
+                lastSpawnedProcess = proc
                 if (isShutdown) {
                     session.terminateAsync()
                     return false
@@ -285,7 +313,8 @@ class StockfishUciEngine private constructor(
 
                     session.sendLine(posCmd)
                     val clampedTime = moveTimeMs.coerceIn(80, 10_000)
-                    session.sendLine("go movetime $clampedTime")
+                    val mySearchId = searchIdGen.incrementAndGet()
+                    session.sendGoForSearch(mySearchId, "go movetime $clampedTime")
 
                     var bestUci: String? = null
                     var lastDepth = 0
@@ -296,37 +325,41 @@ class StockfishUciEngine private constructor(
                     val hardDeadline = monotonicMs() + clampedTime + 3_500L
                     var stopDrainDeadline: Long? = null
 
-                    while (!isShutdown) {
-                        val activeDeadline = stopDrainDeadline ?: hardDeadline
-                        if (monotonicMs() >= activeDeadline) break
+                    try {
+                        while (!isShutdown) {
+                            val activeDeadline = stopDrainDeadline ?: hardDeadline
+                            if (monotonicMs() >= activeDeadline) break
 
-                        val line = session.pollLineOrWake(activeDeadline) ?: break
-                        if (line === STOP_WAKE_SENTINEL) {
-                            if (stopDrainDeadline == null) {
-                                stopDrainDeadline = minOf(hardDeadline, monotonicMs() + STOP_DRAIN_TIMEOUT_MS)
-                            }
-                            continue
-                        }
-                        if (line.startsWith("info ")) {
-                            parseInfo(line)?.let { (d, cp, mate) ->
-                                if (d > 0) lastDepth = d
-                                if (cp != null) {
-                                    lastCp = cp
-                                    lastMate = null
+                            val line = session.pollLineOrWake(activeDeadline) ?: break
+                            if (line === STOP_WAKE_SENTINEL) {
+                                if (stopDrainDeadline == null) {
+                                    stopDrainDeadline = minOf(hardDeadline, monotonicMs() + STOP_DRAIN_TIMEOUT_MS)
                                 }
-                                if (mate != null) {
-                                    lastMate = mate
-                                    lastCp = null
+                                continue
+                            }
+                            if (line.startsWith("info ")) {
+                                parseInfo(line)?.let { (d, cp, mate) ->
+                                    if (d > 0) lastDepth = d
+                                    if (cp != null) {
+                                        lastCp = cp
+                                        lastMate = null
+                                    }
+                                    if (mate != null) {
+                                        lastMate = mate
+                                        lastCp = null
+                                    }
                                 }
+                            } else if (line.startsWith("bestmove ")) {
+                                gotBestMoveLine = true
+                                val tokens = line.trim().split(Regex("\\s+"))
+                                if (tokens.size >= 2 && tokens[1] != "(none)") {
+                                    bestUci = tokens[1]
+                                }
+                                break
                             }
-                        } else if (line.startsWith("bestmove ")) {
-                            gotBestMoveLine = true
-                            val tokens = line.trim().split(Regex("\\s+"))
-                            if (tokens.size >= 2 && tokens[1] != "(none)") {
-                                bestUci = tokens[1]
-                            }
-                            break
                         }
+                    } finally {
+                        session.clearActiveSearch(mySearchId)
                     }
 
                     if (!gotBestMoveLine || isShutdown) {
@@ -403,7 +436,7 @@ class StockfishUciEngine private constructor(
     override fun stopSearch() {
         stopRequested.set(true)
         val session = synchronized(stateLock) { currentSession }
-        session?.sendStopAsync()
+        session?.sendStopForActiveSearchAsync()
     }
 
     override fun shutdown() {

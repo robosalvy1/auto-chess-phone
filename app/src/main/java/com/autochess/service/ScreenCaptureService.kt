@@ -406,8 +406,6 @@ class ScreenCaptureService : Service() {
         }
 
         val updated = measured.copy(transformValid = aspectMatchesFullDisplay)
-        val prevGeo = geometry
-        val sizeChanged = updated.captureWidth != prevGeo.captureWidth || updated.captureHeight != prevGeo.captureHeight
         geometry = updated
         geometryVersion.incrementAndGet()
         engine.stopSearch()
@@ -420,6 +418,9 @@ class ScreenCaptureService : Service() {
                 TAG,
                 "Captured content ${contentWidth}x${contentHeight} does not match full display ${measured.realWidth}x${measured.realHeight}; suspending gestures"
             )
+            synchronized(captureLock) {
+                readerBinding = readerBinding?.let { it.copy(geometry = it.geometry.copy(transformValid = false)) }
+            }
             AutoPlayRuntime.update {
                 it.copy(
                     statusText = "Re-share full screen",
@@ -430,7 +431,14 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        if (sizeChanged) {
+        // Compare against the ACTUAL bound ImageReader dimensions (not `geometry`), so if
+        // onConfigurationChanged ran before onCapturedContentResize, we still resize the reader!
+        val readerSizeMismatch = synchronized(captureLock) {
+            val r = readerBinding?.reader
+            r == null || r.width != updated.captureWidth || r.height != updated.captureHeight
+        }
+
+        if (readerSizeMismatch) {
             synchronized(captureLock) {
                 val vd = virtualDisplay ?: return
                 val oldBinding = readerBinding
@@ -701,19 +709,25 @@ class ScreenCaptureService : Service() {
                 val retrySessionToken = activeSessionToken
                 val retryGeoVersion = geometryVersion.get()
                 val retryFocusGen = a11y.focusGeneration
+                val baseGuard = buildStrokeGuard(retrySessionToken, retryGeoVersion)
+                // Enforce the confirmation hard deadline across fresh-frame check AND every retry stroke!
+                val retryGuard: () -> Boolean = {
+                    baseGuard() && !tracker.isPendingConfirmationExpired(SystemClock.elapsedRealtime())
+                }
+                if (!retryGuard()) return
 
                 // Require the fresh retry frame to STILL match the pre-move position so we NEVER
                 // replay a move that already landed between frames!
                 val fresh = captureFrame() ?: return
                 val (freshFrame, freshGeo) = fresh
+                if (!retryGuard()) return
                 val verifiedCaptureRect = tracker.verifyReadyForDispatch(freshFrame, tracker.game)
                 if (verifiedCaptureRect == null) {
                     Log.i(TAG, "Skipping retry #${event.attempt}: board already moved or invalidated")
                     return
                 }
                 val screenRect = toScreenRect(verifiedCaptureRect, freshGeo) ?: return
-                val strokeGuard = buildStrokeGuard(retrySessionToken, retryGeoVersion)
-                if (!strokeGuard() || !a11y.isChessAppInForeground()) return
+                if (!retryGuard() || !a11y.isChessAppInForeground()) return
 
                 Log.w(TAG, "Move ${event.move} did not land yet — retry #${event.attempt}")
                 val forceDrag = (prefs.inputMode == InputMode.AUTO && event.attempt >= 2) ||
@@ -726,7 +740,7 @@ class ScreenCaptureService : Service() {
                     a11y = a11y,
                     useDrag = forceDrag,
                     expectedFocusGen = retryFocusGen,
-                    strokeGuard = strokeGuard
+                    strokeGuard = retryGuard
                 )
             }
 

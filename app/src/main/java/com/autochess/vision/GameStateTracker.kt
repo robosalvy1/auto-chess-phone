@@ -119,8 +119,18 @@ class GameStateTracker {
         clearPendingOurMove()
         candidateOpponentMove = null
         candidateOpponentHits = 0
-        relocatingLiveGame = hadLiveGame
+        // Preserve relocatingLiveGame across back-to-back invalidations (e.g., rotation + content resize)
+        relocatingLiveGame = relocatingLiveGame || hadLiveGame
         phase = Phase.SEARCHING_BOARD
+    }
+
+    /**
+     * Returns true if no confirmation is active or the pending confirmation has reached
+     * its monotonic hard deadline. Used by retry stroke guards to prevent late taps.
+     */
+    fun isPendingConfirmationExpired(nowMs: Long = monotonicNowMs()): Boolean {
+        if (phase != Phase.CONFIRMING_OUR_MOVE || pendingOurMove == null) return true
+        return (nowMs - pendingOurMoveFirstDispatchedMs) >= OUR_MOVE_HARD_TIMEOUT_MS
     }
 
     private fun clearPendingOurMove() {
@@ -172,15 +182,21 @@ class GameStateTracker {
     }
 
     /**
-     * Checks whether a promotion picker overlay is visually present over the promotion file
-     * (squares along the promotion file changed from the pre-move board state).
+     * Checks whether a promotion picker overlay is visually present over the promotion file.
+     * Requires genuine visual change (occupancy change or board-background disruption by the picker
+     * card) on the promotion square AND at least 2 of the 4 picker squares — unchanged occupied
+     * squares along the file do NOT count as evidence.
      */
     fun isPromotionPickerLikelyVisible(frame: PixelBuffer, move: Move): Boolean {
         val rect = boardRect ?: return false
         if (isPromotionAlreadyCompleted(frame, move)) return false
+
+        val ver = BoardLocator.verifyBoard(frame, rect)
         val observations = SquareAnalyzer.analyzeBoard(frame, rect)
         val (toRow, toCol) = rect.chessSquareToScreenCell(move.to, playerColor)
         val dir = if (toRow == 0) 1 else -1
+
+        var promotionSquareChanged = false
         var changedAlongFile = 0
         for (offset in 0..3) {
             val r = (toRow + offset * dir).coerceIn(0, 7)
@@ -191,12 +207,15 @@ class GameStateTracker {
                 else -> SquareObservation.OCC_EMPTY
             }
             val obs = observations[r * 8 + toCol]
-            // Promotion picker places 4 piece icons along rows 0..3 of the promotion file
-            if (obs.occupied || obs.classifyOccupancy(whiteLumThreshold) != expectedBefore) {
+            val occChanged = obs.classifyOccupancy(whiteLumThreshold) != expectedBefore
+            val expectedBg = if (((r + toCol) and 1) == 0) ver.lightColor else ver.darkColor
+            val bgDisrupted = ver.contrast >= 20f && PixelBuffer.colorDist(obs.localBg, expectedBg) > 36f
+            if (occChanged || bgDisrupted) {
                 changedAlongFile++
+                if (offset == 0) promotionSquareChanged = true
             }
         }
-        return changedAlongFile >= 2
+        return promotionSquareChanged && changedAlongFile >= 2
     }
 
     /**
@@ -298,7 +317,7 @@ class GameStateTracker {
             val observations = SquareAnalyzer.analyzeBoard(frame, rect)
             val chessObs = mapObservationsToChessSquares(observations, playerColor, whiteLumThreshold)
 
-            // Last-chance check if our move or an alternative legal move actually landed
+            // Last-chance check if our move (alone OR followed by an immediate opponent reply) landed
             if (move != null) {
                 val expectedAfterOurs = game.copy().apply { makeMove(move) }
                 if (countMismatches(chessObs, expectedAfterOurs.occupancyMap()) == 0) {
@@ -311,6 +330,23 @@ class GameStateTracker {
                     }
                     phase = Phase.OPPONENT_TURN
                     return TrackerEvent.OurMoveConfirmed(actualMove, game)
+                }
+
+                val actualMoveForReply = resolveObservedPromotion(move, game, observations)
+                val afterResolved = game.copy().apply { makeMove(actualMoveForReply) }
+                if (afterResolved.getStatus() == GameStatus.IN_PROGRESS) {
+                    val quickReply = matchBestLegalMove(afterResolved, observations, chessObs)
+                    if (quickReply != null) {
+                        game.makeMove(actualMoveForReply)
+                        game.makeMove(quickReply)
+                        val status = game.getStatus()
+                        if (status != GameStatus.IN_PROGRESS) {
+                            phase = Phase.GAME_OVER
+                            return TrackerEvent.GameEnded(status, status.name)
+                        }
+                        phase = Phase.OUR_TURN
+                        return TrackerEvent.OpponentMoved(quickReply, game)
+                    }
                 }
             }
 
