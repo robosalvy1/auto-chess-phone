@@ -533,6 +533,22 @@ class VisionAndTrackerTest {
             "Unchanged board with pieces on g7 and g5 must NOT be mistaken for a promotion picker",
             tracker.isPromotionPickerLikelyVisible(unchangedFrame, promoMove)
         )
+
+        // Completed auto-queen immediately recaptured by Black's rook (`g7g8q h8g8`):
+        // Must report completed=true and picker=false so no extra board tap is emitted!
+        val afterPromoAndRecapture = game.copy().apply {
+            makeMoveUci("g7g8q")
+            makeMoveUci("h8g8")
+        }
+        val recaptureFrame = renderPhoneScreen(afterPromoAndRecapture, PieceColor.WHITE)
+        assertTrue(
+            "g7g8q followed immediately by h8g8 must count as completed promotion",
+            tracker.isPromotionAlreadyCompleted(recaptureFrame, promoMove)
+        )
+        assertFalse(
+            "g7g8q followed immediately by h8g8 must NOT trigger promotion picker tap",
+            tracker.isPromotionPickerLikelyVisible(recaptureFrame, promoMove)
+        )
     }
 
     @Test

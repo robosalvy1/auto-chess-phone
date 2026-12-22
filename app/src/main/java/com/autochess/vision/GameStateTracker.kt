@@ -171,21 +171,27 @@ class GameStateTracker {
 
     /**
      * Checks after tapping (from, to) on a pawn promotion whether the promotion already completed
-     * automatically on screen (e.g. Chess.com auto-queen) or whether a promotion picker is open.
+     * automatically on screen (e.g. Chess.com auto-queen), including when the opponent has already
+     * played an immediate legal reply (e.g. `g7g8q h8g8`).
      */
     fun isPromotionAlreadyCompleted(frame: PixelBuffer, move: Move): Boolean {
         val rect = boardRect ?: return false
         val expected = game.copy().apply { makeMove(move) }
         val observations = SquareAnalyzer.analyzeBoard(frame, rect)
         val chessObs = mapObservationsToChessSquares(observations, playerColor, whiteLumThreshold)
-        return countMismatches(chessObs, expected.occupancyMap()) == 0
+        if (countMismatches(chessObs, expected.occupancyMap()) == 0) return true
+        // Also recognize auto-completed promotion followed immediately by a legal opponent reply
+        if (expected.getStatus() == GameStatus.IN_PROGRESS) {
+            if (matchBestLegalMove(expected, observations, chessObs) != null) return true
+        }
+        return false
     }
 
     /**
      * Checks whether a promotion picker overlay is visually present over the promotion file.
      * Requires genuine visual change (occupancy change or board-background disruption by the picker
-     * card) on the promotion square AND at least 2 of the 4 picker squares — unchanged occupied
-     * squares along the file do NOT count as evidence.
+     * card) on the promotion square AND at least 3 of the 4 vertical picker slots (with slots 0 and 1
+     * both non-empty/covered), preventing false positives from completed promotions or unchanged pieces.
      */
     fun isPromotionPickerLikelyVisible(frame: PixelBuffer, move: Move): Boolean {
         val rect = boardRect ?: return false
@@ -198,6 +204,7 @@ class GameStateTracker {
 
         var promotionSquareChanged = false
         var changedAlongFile = 0
+        var coveredPickerSlots = 0
         for (offset in 0..3) {
             val r = (toRow + offset * dir).coerceIn(0, 7)
             val sq = rect.screenCellToChessSquare(r, toCol, playerColor)
@@ -214,8 +221,15 @@ class GameStateTracker {
                 changedAlongFile++
                 if (offset == 0) promotionSquareChanged = true
             }
+            if (obs.occupied || bgDisrupted) {
+                coveredPickerSlots++
+            } else if (offset <= 1) {
+                // On a live vertical promotion picker, neither the promotion square (offset 0)
+                // nor the adjacent second option slot (offset 1) is an empty bare board square.
+                return false
+            }
         }
-        return promotionSquareChanged && changedAlongFile >= 2
+        return promotionSquareChanged && changedAlongFile >= 2 && coveredPickerSlots >= 3
     }
 
     /**

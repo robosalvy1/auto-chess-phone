@@ -40,7 +40,7 @@ class StockfishUciEngine private constructor(
     companion object {
         private const val TAG = "StockfishUciEngine"
         private const val EOF_SENTINEL = "\u0000__STOCKFISH_EOF__\u0000"
-        private const val STOP_WAKE_SENTINEL = "\u0000__STOCKFISH_STOP_WAKE__\u0000"
+        private const val STOP_WAKE_PREFIX = "\u0000__STOCKFISH_STOP_WAKE__:"
         private const val HANDSHAKE_TIMEOUT_MS = 5_000L
         private const val READY_TIMEOUT_MS = 3_000L
         private const val STOP_DRAIN_TIMEOUT_MS = 350L
@@ -59,8 +59,9 @@ class StockfishUciEngine private constructor(
     ) {
         val writeLock = Any()
         val closed = AtomicBoolean(false)
-        @Volatile
-        var activeSearchId: Long = 0L
+        val activeSearchId = AtomicLong(0L)
+        val goSentSearchId = AtomicLong(0L)
+        val cancelledSearchId = AtomicLong(0L)
 
         fun sendLine(cmd: String) {
             synchronized(writeLock) {
@@ -71,36 +72,42 @@ class StockfishUciEngine private constructor(
             }
         }
 
-        fun sendGoForSearch(searchId: Long, goCmd: String) {
+        /**
+         * Checks [cancelledSearchId] under [writeLock] before writing `go`, and marks [goSentSearchId]
+         * atomically under the same lock so an off-thread `stop` is written if and only if `go` was sent.
+         */
+        fun sendGoIfNotCancelled(searchId: Long, goCmd: String): Boolean {
             synchronized(writeLock) {
-                if (closed.get()) throw IllegalStateException("UCI session closed")
-                activeSearchId = searchId
+                if (closed.get() || cancelledSearchId.get() >= searchId) {
+                    return false
+                }
                 writer.write(goCmd)
                 writer.newLine()
                 writer.flush()
+                goSentSearchId.set(searchId)
+                return true
             }
         }
 
         fun clearActiveSearch(searchId: Long) {
-            synchronized(writeLock) {
-                if (activeSearchId == searchId) {
-                    activeSearchId = 0L
-                }
-            }
+            activeSearchId.compareAndSet(searchId, 0L)
+            goSentSearchId.compareAndSet(searchId, 0L)
         }
 
         /**
-         * Scopes the asynchronous `stop` write to the currently active [targetSearchId] so a delayed
-         * stop thread from a finished search can NEVER interrupt the next search on the same process.
+         * Strictly lock-free on the caller thread (safe from Android's main thread during pause/resize):
+         * atomically advances [cancelledSearchId], tags the queue wake token with [targetSearchId],
+         * and writes `stop` off-thread only if `go` was actually sent for [targetSearchId].
          */
         fun sendStopForActiveSearchAsync() {
-            val targetSearchId = synchronized(writeLock) { activeSearchId }
+            val targetSearchId = activeSearchId.get()
             if (targetSearchId == 0L) return
-            lineQueue.offer(STOP_WAKE_SENTINEL)
+            cancelledSearchId.updateAndGet { maxOf(it, targetSearchId) }
+            lineQueue.offer("$STOP_WAKE_PREFIX$targetSearchId")
             Thread({
                 try {
                     synchronized(writeLock) {
-                        if (!closed.get() && activeSearchId == targetSearchId) {
+                        if (!closed.get() && goSentSearchId.get() == targetSearchId) {
                             writer.write("stop\n")
                             writer.flush()
                         }
@@ -240,7 +247,7 @@ class StockfishUciEngine private constructor(
             val uciDeadline = monotonicMs() + HANDSHAKE_TIMEOUT_MS
             while (!isShutdown && monotonicMs() < uciDeadline) {
                 val line = session.pollLineOrWake(uciDeadline) ?: break
-                if (line === STOP_WAKE_SENTINEL) continue
+                if (line.startsWith(STOP_WAKE_PREFIX)) continue
                 if (line.startsWith("id name ")) {
                     name = line.removePrefix("id name ").trim()
                 }
@@ -307,14 +314,10 @@ class StockfishUciEngine private constructor(
                         return@withLock null
                     }
 
-                    if (stopRequested.get() || isShutdown) {
-                        return@withLock null
-                    }
-
-                    session.sendLine(posCmd)
-                    val clampedTime = moveTimeMs.coerceIn(80, 10_000)
                     val mySearchId = searchIdGen.incrementAndGet()
-                    session.sendGoForSearch(mySearchId, "go movetime $clampedTime")
+                    // Publish activeSearchId BEFORE checking stopRequested so any concurrent stopSearch()
+                    // racing before `go` marks cancelledSearchId == mySearchId and prevents launching `go`.
+                    session.activeSearchId.set(mySearchId)
 
                     var bestUci: String? = null
                     var lastDepth = 0
@@ -322,17 +325,31 @@ class StockfishUciEngine private constructor(
                     var lastMate: Int? = null
                     var gotBestMoveLine = false
 
-                    val hardDeadline = monotonicMs() + clampedTime + 3_500L
-                    var stopDrainDeadline: Long? = null
-
                     try {
+                        if (stopRequested.get() || isShutdown || session.cancelledSearchId.get() >= mySearchId) {
+                            return@withLock null
+                        }
+
+                        session.sendLine(posCmd)
+                        val clampedTime = moveTimeMs.coerceIn(80, 10_000)
+                        if (!session.sendGoIfNotCancelled(mySearchId, "go movetime $clampedTime")) {
+                            return@withLock null
+                        }
+
+                        val hardDeadline = monotonicMs() + clampedTime + 3_500L
+                        var stopDrainDeadline: Long? = null
+
                         while (!isShutdown) {
+                            if (session.cancelledSearchId.get() >= mySearchId && stopDrainDeadline == null) {
+                                stopDrainDeadline = minOf(hardDeadline, monotonicMs() + STOP_DRAIN_TIMEOUT_MS)
+                            }
                             val activeDeadline = stopDrainDeadline ?: hardDeadline
                             if (monotonicMs() >= activeDeadline) break
 
                             val line = session.pollLineOrWake(activeDeadline) ?: break
-                            if (line === STOP_WAKE_SENTINEL) {
-                                if (stopDrainDeadline == null) {
+                            if (line.startsWith(STOP_WAKE_PREFIX)) {
+                                val wakeId = line.removePrefix(STOP_WAKE_PREFIX).toLongOrNull()
+                                if (wakeId == mySearchId && stopDrainDeadline == null) {
                                     stopDrainDeadline = minOf(hardDeadline, monotonicMs() + STOP_DRAIN_TIMEOUT_MS)
                                 }
                                 continue
@@ -401,7 +418,7 @@ class StockfishUciEngine private constructor(
         val deadline = monotonicMs() + timeoutMs
         while (!isShutdown && monotonicMs() < deadline) {
             val line = session.pollLineOrWake(deadline) ?: return false
-            if (line === STOP_WAKE_SENTINEL) {
+            if (line.startsWith(STOP_WAKE_PREFIX)) {
                 if (stopRequested.get() || isShutdown) return false
                 continue
             }
