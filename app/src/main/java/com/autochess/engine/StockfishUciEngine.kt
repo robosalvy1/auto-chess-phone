@@ -179,15 +179,18 @@ class StockfishUciEngine private constructor(
 
     private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
-    private fun initializeLocked(): Boolean {
+    private fun initializeLocked(activeGen: Long? = null): Boolean {
         synchronized(stateLock) {
             if (isShutdown) return false
+            if (activeGen != null && cancelledUpToGen.get() >= activeGen) return false
             val existing = activeSessionRef.get()
             if (initialized && existing != null && !existing.closed.get() && existing.process.isAlive) {
                 return true
             }
         }
         teardownSession(markShutdown = false)
+
+        if (activeGen != null && cancelledUpToGen.get() >= activeGen) return false
 
         val cmd = commandProvider()
         if (cmd.isNullOrEmpty()) {
@@ -234,8 +237,13 @@ class StockfishUciEngine private constructor(
             var uciOk = false
             val uciDeadline = monotonicMs() + HANDSHAKE_TIMEOUT_MS
             while (!isShutdown && monotonicMs() < uciDeadline) {
+                if (activeGen != null && cancelledUpToGen.get() >= activeGen) break
                 val line = session.pollLineOrWake(uciDeadline) ?: break
-                if (line.startsWith(STOP_WAKE_PREFIX)) continue
+                if (line.startsWith(STOP_WAKE_PREFIX)) {
+                    val wakeGen = line.removePrefix(STOP_WAKE_PREFIX).toLongOrNull()
+                    if (activeGen != null && wakeGen == activeGen) break
+                    continue
+                }
                 if (line.startsWith("id name ")) {
                     name = line.removePrefix("id name ").trim()
                 }
@@ -244,7 +252,7 @@ class StockfishUciEngine private constructor(
                     break
                 }
             }
-            if (!uciOk || isShutdown) {
+            if (!uciOk || isShutdown || (activeGen != null && cancelledUpToGen.get() >= activeGen)) {
                 Log.e(TAG, "Stockfish handshake failed or cancelled")
                 teardownIfCurrent(session)
                 return false
@@ -254,8 +262,8 @@ class StockfishUciEngine private constructor(
             session.sendLine("setoption name Threads value $threads")
             session.sendLine("setoption name Hash value 32")
 
-            if (!awaitReady(session, READY_TIMEOUT_MS, activeGen = null) || isShutdown) {
-                Log.e(TAG, "Stockfish timed out waiting for readyok")
+            if (!awaitReady(session, READY_TIMEOUT_MS, activeGen = activeGen) || isShutdown) {
+                Log.e(TAG, "Stockfish timed out or cancelled waiting for readyok")
                 teardownIfCurrent(session)
                 return false
             }
@@ -280,12 +288,13 @@ class StockfishUciEngine private constructor(
         withContext(Dispatchers.IO) {
             searchMutex.withLock {
                 if (isShutdown) return@withLock null
-                if (!initializeLocked()) return@withLock null
-                val session = activeSessionRef.get() ?: return@withLock null
-                if (isShutdown || session.closed.get()) return@withLock null
-
-                // Allocate a fresh generation strictly greater than any previous stop target.
+                // Allocate generation BEFORE initializeLocked() so a stopSearch() during startup
+                // cancels this request cleanly instead of being lost.
                 val myGen = searchGeneration.incrementAndGet()
+                if (!initializeLocked(activeGen = myGen)) return@withLock null
+                if (isShutdown || cancelledUpToGen.get() >= myGen) return@withLock null
+                val session = activeSessionRef.get() ?: return@withLock null
+                if (session.closed.get()) return@withLock null
 
                 try {
                     val posCmd = if (game.initialFen == ChessGame.START_FEN) {
@@ -298,10 +307,11 @@ class StockfishUciEngine private constructor(
 
                     session.lineQueue.clear()
                     if (!awaitReady(session, READY_TIMEOUT_MS, activeGen = myGen)) {
-                        if (cancelledUpToGen.get() < myGen && !isShutdown) {
-                            Log.w(TAG, "Stockfish failed readyok before search; restarting session")
-                            teardownIfCurrent(session)
-                        }
+                        // Always tear down the session whenever `isready` did not receive its matching
+                        // `readyok` (whether timed out or cancelled) so a late `readyok` can never
+                        // satisfy the next search's readiness check.
+                        Log.w(TAG, "Stockfish readiness check did not complete; restarting session")
+                        teardownIfCurrent(session)
                         return@withLock null
                     }
 
