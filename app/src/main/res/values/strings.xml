@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Auto Chess</string>
+    <string name="accessibility_service_label">Auto Chess Assistant</string>
+    <string name="accessibility_service_description">Detects when Chess.com opens so Auto Chess can ask if you want to auto-play, and performs chess moves on the board when you activate it.</string>
+</resources>

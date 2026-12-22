@@ -1,0 +1,20 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Bundled Stockfish 19 ARM64 native binary (100.7 MB, exceeds GitHub 100 MB limit).
+# Automatically downloaded by the `fetchStockfish` Gradle task during build.
+app/src/main/jniLibs/arm64-v8a/libstockfish.so
