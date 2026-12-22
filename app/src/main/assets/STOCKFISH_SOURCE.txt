@@ -1,0 +1,20 @@
+Stockfish Engine — GPLv3 Corresponding Source Notice
+====================================================
+
+The ARM64 variant of Auto Chess bundles an unmodified official Android ARM64
+build of Stockfish (licensed under the GNU General Public License, version 3;
+see STOCKFISH_LICENSE.txt in this same directory).
+
+Bundled release details:
+- Release tag: stockfish-dev-20261221-358d1948
+- Git commit: 358d1948
+- Archive: stockfish-android-arm64-universal.tar.gz
+- Archive SHA-256: 52e7c12247248d16dabeca42c41a7f91b7d6278d774b45632c8a87bc4aebc8cc
+
+Corresponding Source Code:
+- Release page (includes full source tree inside the release archive):
+  https://github.com/official-stockfish/Stockfish/releases/tag/stockfish-dev-20261221-358d1948
+- Exact commit tree on GitHub:
+  https://github.com/official-stockfish/Stockfish/tree/358d1948
+- Direct source archive:
+  https://github.com/official-stockfish/Stockfish/archive/358d1948.tar.gz
